@@ -1,0 +1,43 @@
+//! Cypher graph frontend for Turso.
+//!
+//! Aligned with `postgres/frontend` multi-frontend conventions and requiring
+//! zero changes to `turso_core`:
+//! - `DialectHost`: `GraphDialect` + `DialectChecks` + `DialectTyping` +
+//!   `Catalog::load_steps` + pure-Rust `native_ext` + `ConnectionHooks`.
+//! - `AttachHost`: `GraphConnection::attach` and `attach_ephemeral` over any
+//!   existing `Arc<turso_core::Connection>` using `turso_core::Schema`
+//!   reflection and public `Connection` APIs.
+
+#![deny(unsafe_code)]
+
+mod catalog;
+mod dialect;
+mod error;
+mod functions;
+mod hooks;
+mod open;
+mod schema_init;
+mod schema_state;
+mod session;
+mod statement;
+mod typing_hook;
+mod vtab;
+
+pub use catalog::{
+    GraphRegistration, NodeSourceRegistration, RelationshipSourceRegistration,
+    RoleSourceRegistration,
+};
+pub use dialect::{GraphDialect, GRAPH_DIALECT_NAME};
+pub use error::{
+    Error, ErrorReport, Result, STATUS_CATALOG_ERROR, STATUS_CONSTRAINT_VIOLATION,
+    STATUS_DATA_EXCEPTION, STATUS_DIVISION_BY_ZERO, STATUS_FEATURE_NOT_SUPPORTED,
+    STATUS_INTERNAL_ERROR, STATUS_SYNTAX_ERROR,
+};
+pub use open::{open_database, open_database_async, open_database_with_io, OpenDatabaseState};
+pub use schema_state::{
+    ExtensionRecord, RegisteredGraph, RegisteredRole, RegisteredSource, SchemaState, SourceKind,
+};
+pub use session::{GraphConnection, GraphHostMode};
+pub use statement::{DeferredStep, GraphStatement};
+pub use typing_hook::TypingMode;
+pub use vtab::{GRAPH_EXPAND_VTAB_NAME, TURSO_GRAPHS_VTAB_NAME};

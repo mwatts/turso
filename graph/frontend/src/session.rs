@@ -1,0 +1,377 @@
+//! `GraphConnection`: unified session handle for `DialectHost` and `AttachHost`.
+
+use std::sync::Arc;
+
+use parking_lot::RwLock;
+use turso_ast as ast;
+use turso_core::connection::TransactionState;
+use turso_core::schema::Schema;
+use turso_core::{ConnectOpts, Connection, Database, Numeric, SessionRole, Value};
+use turso_graph_ir::GraphId;
+use turso_graph_runtime::Graph;
+
+use crate::catalog::{
+    create_owned_graph, drop_graph, infer_graph_from_schema, load_catalog_from_tables,
+    register_graph, upsert_extension, GraphRegistration,
+};
+use crate::dialect::GRAPH_DIALECT_NAME;
+use crate::error::{Error, Result};
+use crate::functions::register_attach_functions;
+use crate::hooks::{CachedSnapshot, ExpandEstimate, FreshnessStamp, GraphSessionState};
+use crate::schema_init;
+use crate::schema_state::{schema_state, RegisteredGraph, SchemaState};
+use crate::statement::{DeferredStep, GraphStatement};
+use crate::vtab::register_attach_vtabs;
+
+/// How a `GraphConnection` is bound to its underlying `turso_core::Connection`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphHostMode {
+    /// Connected to a `GraphDialect` database with `ConnectionHooks`,
+    /// `Catalog::load_steps`, and pure-Rust `native_ext` extensions.
+    DialectPinned,
+    /// Attached to an existing foreign-dialect (typically `SqliteDialect`)
+    /// connection with persistent `__turso_internal_g_*` catalog tables.
+    AttachPersistent,
+    /// Attached to an existing foreign-dialect connection in zero-DDL mode:
+    /// graph sources and roles are inferred live from `turso_core::Schema`.
+    AttachEphemeral,
+}
+
+/// A graph session bound to a `turso_core::Connection`.
+pub struct GraphConnection {
+    conn: Arc<Connection>,
+    mode: GraphHostMode,
+    session: Arc<GraphSessionState>,
+    ephemeral_name: Option<String>,
+    cached_schema: RwLock<Arc<Schema>>,
+}
+
+impl GraphConnection {
+    /// Opens a `DialectHost` session on a `GraphDialect` database with
+    /// superuser role and `GraphSessionState` `ConnectionHooks`.
+    pub fn connect(db: &Arc<Database>) -> Result<Self> {
+        Self::connect_with(db, ConnectOpts::new(SessionRole::Superuser))
+    }
+
+    /// Opens a `DialectHost` session with custom `ConnectOpts` (for example an
+    /// encryption key or page codec).
+    pub fn connect_with(db: &Arc<Database>, opts: ConnectOpts) -> Result<Self> {
+        if db.dialect().name() != GRAPH_DIALECT_NAME {
+            return Err(Error::catalog(format!(
+                "GraphConnection::connect requires `{GRAPH_DIALECT_NAME}` dialect, got `{}`",
+                db.dialect().name()
+            )));
+        }
+        let session = Arc::new(GraphSessionState::default());
+        let conn = db.connect_with_hooks(opts, session.clone())?;
+        let schema = conn.current_schema();
+        Ok(Self {
+            conn,
+            mode: GraphHostMode::DialectPinned,
+            session,
+            ephemeral_name: None,
+            cached_schema: RwLock::new(schema),
+        })
+    }
+
+    /// Attaches Cypher to an already-open `Connection` (typically
+    /// `SqliteDialect`), bootstrapping `__turso_internal_g_*` tables if needed
+    /// and registering Cypher functions and virtual tables dynamically.
+    pub fn attach(conn: Arc<Connection>) -> Result<Self> {
+        let session = Arc::new(GraphSessionState::default());
+        bootstrap_attach_catalog(&conn)?;
+        register_attach_functions(&conn);
+        register_attach_vtabs(&conn, session.clone())?;
+        let state = Arc::new(load_catalog_from_tables(&conn)?);
+        session.set_attach_catalog(state);
+        let schema = conn.current_schema();
+        Ok(Self {
+            conn,
+            mode: GraphHostMode::AttachPersistent,
+            session,
+            ephemeral_name: None,
+            cached_schema: RwLock::new(schema),
+        })
+    }
+
+    /// Attaches Cypher to an already-open `Connection` without writing any
+    /// `__turso_internal_g_*` tables. Graph node sources and relationship roles
+    /// are inferred directly from `turso_core::Schema` (`BTreeTable` columns,
+    /// primary keys, and foreign keys), so this works on read-only databases.
+    pub fn attach_ephemeral(conn: Arc<Connection>, graph_name: impl Into<String>) -> Result<Self> {
+        let graph_name = graph_name.into();
+        let session = Arc::new(GraphSessionState::default());
+        register_attach_functions(&conn);
+        register_attach_vtabs(&conn, session.clone())?;
+        let state = Arc::new(infer_graph_from_schema(&conn, &graph_name));
+        session.set_attach_catalog(state);
+        let schema = conn.current_schema();
+        Ok(Self {
+            conn,
+            mode: GraphHostMode::AttachEphemeral,
+            session,
+            ephemeral_name: Some(graph_name),
+            cached_schema: RwLock::new(schema),
+        })
+    }
+
+    pub fn host_mode(&self) -> GraphHostMode {
+        self.mode
+    }
+
+    pub fn inner(&self) -> &Arc<Connection> {
+        &self.conn
+    }
+
+    /// Returns whether the underlying connection is currently inside a write
+    /// transaction.
+    pub fn in_write_transaction(&self) -> bool {
+        matches!(self.conn.get_tx_state(), TransactionState::Write { .. })
+    }
+
+    /// Returns the active `SchemaState` for this connection, refreshing
+    /// automatically in `AttachEphemeral` mode when the underlying `Schema`
+    /// pointer changes.
+    pub fn schema_state(&self) -> Result<Arc<SchemaState>> {
+        match self.mode {
+            GraphHostMode::DialectPinned => {
+                let current = self.conn.current_schema();
+                if let Some(state) = schema_state(&current) {
+                    return Ok(Arc::new(state.clone()));
+                }
+                Ok(Arc::new(load_catalog_from_tables(&self.conn)?))
+            }
+            GraphHostMode::AttachPersistent => {
+                if let Some(cached) = self.session.attach_catalog() {
+                    return Ok(cached);
+                }
+                let loaded = Arc::new(load_catalog_from_tables(&self.conn)?);
+                self.session.set_attach_catalog(loaded.clone());
+                Ok(loaded)
+            }
+            GraphHostMode::AttachEphemeral => {
+                let current = self.conn.current_schema();
+                let schema_changed = !Arc::ptr_eq(&self.cached_schema.read(), &current);
+                if schema_changed || self.session.attach_catalog().is_none() {
+                    let name = self.ephemeral_name.as_deref().unwrap_or("default");
+                    let inferred = Arc::new(infer_graph_from_schema(&self.conn, name));
+                    self.session.set_attach_catalog(inferred.clone());
+                    *self.cached_schema.write() = current;
+                    return Ok(inferred);
+                }
+                Ok(self
+                    .session
+                    .attach_catalog()
+                    .unwrap_or_else(|| Arc::new(SchemaState::default())))
+            }
+        }
+    }
+
+    /// Reloads persisted catalog tables into the session cache.
+    pub fn refresh_catalog(&self) -> Result<Arc<SchemaState>> {
+        match self.mode {
+            GraphHostMode::DialectPinned => {
+                crate::catalog::reload_dialect_schema(&self.conn)?;
+                self.schema_state()
+            }
+            GraphHostMode::AttachPersistent => {
+                let loaded = Arc::new(load_catalog_from_tables(&self.conn)?);
+                self.session.set_attach_catalog(loaded.clone());
+                *self.cached_schema.write() = self.conn.current_schema();
+                Ok(loaded)
+            }
+            GraphHostMode::AttachEphemeral => {
+                let name = self.ephemeral_name.as_deref().unwrap_or("default");
+                let inferred = Arc::new(infer_graph_from_schema(&self.conn, name));
+                self.session.set_attach_catalog(inferred.clone());
+                *self.cached_schema.write() = self.conn.current_schema();
+                Ok(inferred)
+            }
+        }
+    }
+
+    /// Lists all graphs visible to this connection.
+    pub fn graphs(&self) -> Result<Vec<RegisteredGraph>> {
+        Ok(self.schema_state()?.graphs.clone())
+    }
+
+    /// Creates a new owned graph backed by minimal `__turso_internal_g_{n,l,e}{id}`
+    /// storage tables.
+    pub fn create_owned_graph(
+        &self,
+        name: &str,
+        include_many_roles: bool,
+    ) -> Result<RegisteredGraph> {
+        self.require_persistent_mode("create_owned_graph")?;
+        let graph = create_owned_graph(&self.conn, name, include_many_roles)?;
+        self.sync_after_catalog_write()?;
+        Ok(graph)
+    }
+
+    /// Registers existing SQL tables as a named graph in `__turso_internal_g_*`.
+    pub fn register_graph(&self, registration: &GraphRegistration) -> Result<RegisteredGraph> {
+        self.require_persistent_mode("register_graph")?;
+        let graph = register_graph(&self.conn, registration)?;
+        self.sync_after_catalog_write()?;
+        Ok(graph)
+    }
+
+    /// Drops a registered graph and any owned storage tables.
+    pub fn drop_graph(&self, name: &str) -> Result<bool> {
+        self.require_persistent_mode("drop_graph")?;
+        let dropped = drop_graph(&self.conn, name)?;
+        self.sync_after_catalog_write()?;
+        Ok(dropped)
+    }
+
+    /// Stores or replaces one keyed extension payload (`semantic`,
+    /// `constraint`, `fts`) in `__turso_internal_g_ext`.
+    pub fn upsert_extension(
+        &self,
+        graph_id: GraphId,
+        kind: &str,
+        name: &str,
+        body: &[u8],
+    ) -> Result<()> {
+        self.require_persistent_mode("upsert_extension")?;
+        upsert_extension(&self.conn, graph_id, kind, name, body)?;
+        self.sync_after_catalog_write()?;
+        Ok(())
+    }
+
+    /// Prepares a directly constructed `turso_ast::Stmt` via
+    /// `Connection::prepare_ast_stmt`, preserving AST-based core reprepare.
+    pub fn prepare_ast(&self, stmt: ast::Stmt) -> Result<GraphStatement> {
+        let core_stmt = self.conn.prepare_ast_stmt(stmt)?;
+        let schema = self.conn.current_schema();
+        let state = self.schema_state()?;
+        Ok(GraphStatement::from_core(core_stmt, schema, state))
+    }
+
+    /// Prepares raw SQLite SQL directly against the underlying connection.
+    pub fn prepare_sqlite(&self, sql: &str) -> Result<GraphStatement> {
+        let core_stmt = self.conn.prepare_sqlite(sql)?;
+        let schema = self.conn.current_schema();
+        let state = self.schema_state()?;
+        Ok(GraphStatement::from_core(core_stmt, schema, state))
+    }
+
+    /// Builds a multi-step deferred statement over compiled AST steps.
+    pub fn prepare_deferred(&self, steps: Vec<DeferredStep>) -> Result<GraphStatement> {
+        let schema = self.conn.current_schema();
+        let state = self.schema_state()?;
+        Ok(GraphStatement::deferred(
+            self.conn.clone(),
+            steps,
+            schema,
+            state,
+        ))
+    }
+
+    /// Installs an in-memory CSR snapshot for `graph_id` stamped with the
+    /// current `(total_changes, data_version, tx_state, rollback_epoch)`.
+    pub fn install_snapshot(&self, graph_id: GraphId, graph: Arc<Graph>) -> Result<()> {
+        let stamp = self.current_freshness_stamp()?;
+        self.session
+            .put_snapshot(graph_id, CachedSnapshot { graph, stamp });
+        Ok(())
+    }
+
+    /// Checks whether the cached CSR snapshot for `graph_id` is still fresh
+    /// without touching `core/` (`total_changes` + `PRAGMA data_version` +
+    /// `get_tx_state` + `ConnectionHooks` rollback epoch).
+    pub fn snapshot_is_fresh(&self, graph_id: GraphId) -> Result<bool> {
+        let stamp = self.current_freshness_stamp()?;
+        Ok(self
+            .session
+            .get_snapshot(graph_id)
+            .is_some_and(|cached| cached.stamp == stamp))
+    }
+
+    /// Sets a per-session cost/row estimate hint for `graph_expand`.
+    pub fn set_expand_estimate(&self, estimated_rows: u32, estimated_cost: f64) {
+        self.session.set_expand_estimate(Some(ExpandEstimate {
+            estimated_rows,
+            estimated_cost,
+        }));
+    }
+
+    /// Clears all cached CSR snapshots on this session.
+    pub fn clear_snapshots(&self) {
+        self.session.invalidate_snapshots();
+    }
+
+    fn require_persistent_mode(&self, operation: &str) -> Result<()> {
+        if self.mode == GraphHostMode::AttachEphemeral {
+            return Err(Error::catalog(format!(
+                "`{operation}` is not available in zero-DDL `AttachEphemeral` mode"
+            )));
+        }
+        Ok(())
+    }
+
+    fn sync_after_catalog_write(&self) -> Result<()> {
+        self.session.invalidate_snapshots();
+        if self.mode == GraphHostMode::AttachPersistent {
+            let loaded = Arc::new(load_catalog_from_tables(&self.conn)?);
+            self.session.set_attach_catalog(loaded);
+        }
+        *self.cached_schema.write() = self.conn.current_schema();
+        Ok(())
+    }
+
+    fn current_freshness_stamp(&self) -> Result<FreshnessStamp> {
+        let in_write_tx = self.session.observe_tx_state(&self.conn);
+        let total_changes = self.conn.total_changes();
+        let data_version = query_data_version(&self.conn)?;
+        let rollback_epoch = self.session.rollback_epoch();
+        Ok(FreshnessStamp {
+            total_changes,
+            data_version,
+            in_write_tx,
+            rollback_epoch,
+        })
+    }
+}
+
+fn bootstrap_attach_catalog(conn: &Arc<Connection>) -> Result<()> {
+    let schema = conn.current_schema();
+    let statements = schema_init::initialize_statements(&schema, false)?.collect::<Vec<_>>();
+    if statements.is_empty() {
+        return Ok(());
+    }
+    let needs_tx = conn.get_auto_commit();
+    if needs_tx {
+        let mut begin = conn.prepare_engine_schema_statement("BEGIN IMMEDIATE")?;
+        begin.run_ignore_rows()?;
+    }
+    let result = (|| -> Result<()> {
+        for sql in &statements {
+            let mut stmt = conn.prepare_engine_schema_statement(sql)?;
+            stmt.run_ignore_rows()?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        if needs_tx {
+            if let Ok(mut rb) = conn.prepare_engine_schema_statement("ROLLBACK") {
+                let _ = rb.run_ignore_rows();
+            }
+        }
+        return Err(err);
+    }
+    if needs_tx {
+        let mut commit = conn.prepare_engine_schema_statement("COMMIT")?;
+        commit.run_ignore_rows()?;
+    }
+    Ok(())
+}
+
+fn query_data_version(conn: &Arc<Connection>) -> Result<i64> {
+    let mut stmt = conn.prepare_internal("PRAGMA data_version")?;
+    let rows = stmt.run_collect_rows()?;
+    match rows.first().and_then(|row| row.first()) {
+        Some(Value::Numeric(Numeric::Integer(v))) => Ok(*v),
+        _ => Ok(0),
+    }
+}

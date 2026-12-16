@@ -1,0 +1,248 @@
+//! Pure-Rust Cypher scalar function kernel with dual host bindings.
+//!
+//! `DialectHost` binds every function directly to `OpenOptions` via
+//! `turso_core::native_ext::ScalarFunction` (zero FFI, zero `unsafe`).
+//! `AttachHost` binds the same kernel to an already-open `Connection` via
+//! `attach_ext::register_attach_functions`.
+
+mod attach_ext;
+mod cypher_ops;
+mod native;
+mod temporal;
+
+use turso_ast::FunctionId;
+use turso_core::native_ext::FunctionArity;
+use turso_core::{Result, Value};
+
+pub(crate) use attach_ext::register_attach_functions;
+pub(crate) use native::register_native_functions;
+
+/// Stable dialect function metadata shared by `DialectHost` (`FunctionId` +
+/// `GraphDialectTyping`) and `AttachHost`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CypherFuncSpec {
+    pub(crate) id: FunctionId,
+    pub(crate) name: &'static str,
+    pub(crate) arity: FunctionArity,
+    pub(crate) deterministic: bool,
+    pub(crate) strict: bool,
+    pub(crate) leakproof: bool,
+}
+
+pub(crate) const FUNC_DURATION_MAKE: FunctionId = FunctionId(1);
+pub(crate) const FUNC_DURATION_PARSE: FunctionId = FunctionId(2);
+pub(crate) const FUNC_DURATION_GET: FunctionId = FunctionId(3);
+pub(crate) const FUNC_DURATION_ADD: FunctionId = FunctionId(4);
+pub(crate) const FUNC_DURATION_NEG: FunctionId = FunctionId(5);
+pub(crate) const FUNC_DURATION_BETWEEN: FunctionId = FunctionId(6);
+pub(crate) const FUNC_TEMPORAL_MAKE: FunctionId = FunctionId(7);
+pub(crate) const FUNC_TEMPORAL_TRUNCATE: FunctionId = FunctionId(8);
+pub(crate) const FUNC_TEMPORAL_PARSE: FunctionId = FunctionId(9);
+pub(crate) const FUNC_TEMPORAL_GET: FunctionId = FunctionId(10);
+pub(crate) const FUNC_TEMPORAL_NOW: FunctionId = FunctionId(11);
+pub(crate) const FUNC_DATETIME_ADD_DURATION: FunctionId = FunctionId(12);
+pub(crate) const FUNC_DATETIME_SUB_DURATION: FunctionId = FunctionId(13);
+pub(crate) const FUNC_CYPHER_RAISE: FunctionId = FunctionId(14);
+pub(crate) const FUNC_CYPHER_EQUALS: FunctionId = FunctionId(15);
+pub(crate) const FUNC_CYPHER_ADD: FunctionId = FunctionId(16);
+pub(crate) const FUNC_CYPHER_SUB: FunctionId = FunctionId(17);
+pub(crate) const FUNC_CYPHER_CONCAT: FunctionId = FunctionId(18);
+pub(crate) const FUNC_CYPHER_DIV: FunctionId = FunctionId(19);
+pub(crate) const FUNC_SPLIT: FunctionId = FunctionId(20);
+
+pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 20] = [
+    CypherFuncSpec {
+        id: FUNC_DURATION_MAKE,
+        name: "duration_make",
+        arity: FunctionArity::Variadic,
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_DURATION_PARSE,
+        name: "duration_parse",
+        arity: FunctionArity::Exact(1),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_DURATION_GET,
+        name: "duration_get",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_DURATION_ADD,
+        name: "duration_add",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_DURATION_NEG,
+        name: "duration_neg",
+        arity: FunctionArity::Exact(1),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_DURATION_BETWEEN,
+        name: "duration_between",
+        arity: FunctionArity::OneOf(&[2, 3]),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_TEMPORAL_MAKE,
+        name: "temporal_make",
+        arity: FunctionArity::OneOf(&[2, 3]),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_TEMPORAL_TRUNCATE,
+        name: "temporal_truncate",
+        arity: FunctionArity::OneOf(&[2, 3]),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_TEMPORAL_PARSE,
+        name: "temporal_parse",
+        arity: FunctionArity::OneOf(&[1, 2]),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_TEMPORAL_GET,
+        name: "temporal_get",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_TEMPORAL_NOW,
+        name: "temporal_now",
+        arity: FunctionArity::OneOf(&[1, 2]),
+        deterministic: false,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_DATETIME_ADD_DURATION,
+        name: "datetime_add_duration",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_DATETIME_SUB_DURATION,
+        name: "datetime_sub_duration",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_RAISE,
+        name: "cypher_raise",
+        arity: FunctionArity::OneOf(&[1, 2]),
+        deterministic: false,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_EQUALS,
+        name: "cypher_equals",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: false,
+        leakproof: true,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_ADD,
+        name: "cypher_add",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_SUB,
+        name: "cypher_sub",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_CONCAT,
+        name: "cypher_concat",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_DIV,
+        name: "cypher_div",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_SPLIT,
+        name: "split",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+];
+
+pub(crate) fn spec_by_id(id: FunctionId) -> Option<&'static CypherFuncSpec> {
+    CYPHER_FUNCTIONS.iter().find(|spec| spec.id == id)
+}
+
+/// Evaluates a Cypher built-in function directly on `turso_core::Value`s.
+pub(crate) fn eval_function(id: FunctionId, args: &[Value]) -> Result<Value> {
+    match id {
+        FUNC_DURATION_MAKE => temporal::duration_make(args),
+        FUNC_DURATION_PARSE => temporal::duration_parse(args),
+        FUNC_DURATION_GET => temporal::duration_get(args),
+        FUNC_DURATION_ADD => temporal::duration_add(args),
+        FUNC_DURATION_NEG => temporal::duration_neg(args),
+        FUNC_DURATION_BETWEEN => temporal::duration_between(args),
+        FUNC_TEMPORAL_MAKE => temporal::temporal_make(args),
+        FUNC_TEMPORAL_TRUNCATE => temporal::temporal_truncate(args),
+        FUNC_TEMPORAL_PARSE => temporal::temporal_parse(args),
+        FUNC_TEMPORAL_GET => temporal::temporal_get(args),
+        FUNC_TEMPORAL_NOW => temporal::temporal_now(args),
+        FUNC_DATETIME_ADD_DURATION => temporal::datetime_add_duration(args),
+        FUNC_DATETIME_SUB_DURATION => temporal::datetime_sub_duration(args),
+        FUNC_CYPHER_RAISE => cypher_ops::cypher_raise(args),
+        FUNC_CYPHER_EQUALS => cypher_ops::cypher_equals(args),
+        FUNC_CYPHER_ADD => cypher_ops::cypher_add(args),
+        FUNC_CYPHER_SUB => cypher_ops::cypher_sub(args),
+        FUNC_CYPHER_CONCAT => cypher_ops::cypher_concat(args),
+        FUNC_CYPHER_DIV => cypher_ops::cypher_div(args),
+        FUNC_SPLIT => cypher_ops::split(args),
+        other => Err(crate::error::cypher_limbo_error(
+            crate::error::STATUS_INTERNAL_ERROR,
+            format!("unknown graph function id {}", other.0),
+        )),
+    }
+}

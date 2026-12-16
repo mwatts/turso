@@ -7419,6 +7419,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "turso_graph_frontend"
+version = "0.9.0-pre.10"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.16",
+ "tracing",
+ "turso_ast",
+ "turso_core",
+ "turso_ext",
+ "turso_graph_cypher",
+ "turso_graph_ir",
+ "turso_graph_runtime",
+ "turso_macros",
+ "turso_pg_tz",
+ "turso_sqlite",
+]
+
+[[package]]
 name = "turso_graph_ir"
 version = "0.9.0-pre.10"
 dependencies = [
@@ -7435,6 +7456,19 @@ dependencies = [
  "toml 0.8.22",
  "turso_graph_ir",
  "turso_macros",
+]
+
+[[package]]
+name = "turso_graph_tests"
+version = "0.9.0-pre.10"
+dependencies = [
+ "tempfile",
+ "turso_ast",
+ "turso_core",
+ "turso_graph_frontend",
+ "turso_graph_ir",
+ "turso_graph_runtime",
+ "turso_sqlite",
 ]
 
 [[package]]

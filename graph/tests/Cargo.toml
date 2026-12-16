@@ -1,0 +1,23 @@
+[package]
+name = "turso_graph_tests"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Integration tests for the Turso Cypher graph frontend"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+turso_ast = { workspace = true }
+turso_core = { workspace = true }
+turso_graph_frontend = { workspace = true }
+turso_graph_ir = { workspace = true }
+turso_graph_runtime = { workspace = true }
+turso_sqlite = { workspace = true }

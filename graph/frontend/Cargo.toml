@@ -1,0 +1,31 @@
+[package]
+name = "turso_graph_frontend"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cypher graph frontend for Turso aligned with main multi-frontend seams"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+chrono = { workspace = true, features = ["clock", "std"] }
+parking_lot = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+turso_ast = { workspace = true }
+turso_core = { workspace = true }
+turso_ext = { workspace = true, features = ["core_only"] }
+turso_graph_cypher = { workspace = true }
+turso_graph_ir = { workspace = true }
+turso_graph_runtime = { workspace = true }
+turso_macros = { workspace = true }
+turso_pg_tz = { workspace = true }
+turso_sqlite = { workspace = true }

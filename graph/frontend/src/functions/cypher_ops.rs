@@ -1,0 +1,412 @@
+//! Polymorphic Cypher runtime operators and string helpers on `turso_core::Value`.
+
+use serde_json::Value as JsonValue;
+use turso_core::{Numeric, Result, Value};
+
+use crate::error::{cypher_limbo_error, STATUS_DATA_EXCEPTION, STATUS_DIVISION_BY_ZERO};
+
+pub(super) fn cypher_raise(args: &[Value]) -> Result<Value> {
+    let message = match args.first() {
+        Some(Value::Text(text)) => text.as_str().to_owned(),
+        Some(other) => other.to_string(),
+        None => "cypher runtime error".to_owned(),
+    };
+    let code = match args.get(1) {
+        Some(Value::Text(text)) if text.as_str() == STATUS_DIVISION_BY_ZERO => {
+            STATUS_DIVISION_BY_ZERO
+        }
+        _ => STATUS_DATA_EXCEPTION,
+    };
+    Err(cypher_limbo_error(code, message))
+}
+
+pub(super) fn cypher_equals(args: &[Value]) -> Result<Value> {
+    let (Some(left), Some(right)) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(left, Value::Null) || matches!(right, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let left_json = to_comparison_json(left);
+    let right_json = to_comparison_json(right);
+    match deep_equal(&left_json, &right_json) {
+        Some(true) => Ok(Value::from_i64(1)),
+        Some(false) => Ok(Value::from_i64(0)),
+        None => Ok(Value::Null),
+    }
+}
+
+pub(super) fn cypher_add(args: &[Value]) -> Result<Value> {
+    let (Some(left), Some(right)) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(left, Value::Null) || matches!(right, Value::Null) {
+        return Ok(Value::Null);
+    }
+    match (left, right) {
+        (Value::Numeric(Numeric::Integer(a)), Value::Numeric(Numeric::Integer(b))) => a
+            .checked_add(*b)
+            .map(Value::from_i64)
+            .ok_or_else(|| cypher_limbo_error(STATUS_DATA_EXCEPTION, "integer overflow in +")),
+        (Value::Numeric(a), Value::Numeric(b)) => {
+            Ok(Value::from_f64(numeric_f64(*a) + numeric_f64(*b)))
+        }
+        (Value::Text(a), Value::Text(b)) => {
+            if let (Some(JsonValue::Array(mut la)), Some(JsonValue::Array(rb))) = (
+                parse_json_container(a.as_str()),
+                parse_json_container(b.as_str()),
+            ) {
+                la.extend(rb);
+                return Ok(render_json(&JsonValue::Array(la)));
+            }
+            if let Some(JsonValue::Array(mut la)) = parse_json_container(a.as_str()) {
+                la.push(JsonValue::String(b.as_str().to_owned()));
+                return Ok(render_json(&JsonValue::Array(la)));
+            }
+            if let Some(JsonValue::Array(rb)) = parse_json_container(b.as_str()) {
+                let mut out = Vec::with_capacity(rb.len() + 1);
+                out.push(JsonValue::String(a.as_str().to_owned()));
+                out.extend(rb);
+                return Ok(render_json(&JsonValue::Array(out)));
+            }
+            Ok(Value::build_text(format!("{}{}", a.as_str(), b.as_str())))
+        }
+        (Value::Text(a), other) => {
+            if let Some(JsonValue::Array(mut list)) = parse_json_container(a.as_str()) {
+                list.push(to_comparison_json(other));
+                return Ok(render_json(&JsonValue::Array(list)));
+            }
+            Ok(Value::build_text(format!(
+                "{}{}",
+                a.as_str(),
+                format_scalar(other)
+            )))
+        }
+        (other, Value::Text(b)) => {
+            if let Some(JsonValue::Array(list)) = parse_json_container(b.as_str()) {
+                let mut out = Vec::with_capacity(list.len() + 1);
+                out.push(to_comparison_json(other));
+                out.extend(list);
+                return Ok(render_json(&JsonValue::Array(out)));
+            }
+            Ok(Value::build_text(format!(
+                "{}{}",
+                format_scalar(other),
+                b.as_str()
+            )))
+        }
+        _ => Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "incompatible operand types for +",
+        )),
+    }
+}
+
+pub(super) fn cypher_sub(args: &[Value]) -> Result<Value> {
+    let (Some(left), Some(right)) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(left, Value::Null) || matches!(right, Value::Null) {
+        return Ok(Value::Null);
+    }
+    match (left, right) {
+        (Value::Numeric(Numeric::Integer(a)), Value::Numeric(Numeric::Integer(b))) => a
+            .checked_sub(*b)
+            .map(Value::from_i64)
+            .ok_or_else(|| cypher_limbo_error(STATUS_DATA_EXCEPTION, "integer overflow in -")),
+        (Value::Numeric(a), Value::Numeric(b)) => {
+            Ok(Value::from_f64(numeric_f64(*a) - numeric_f64(*b)))
+        }
+        _ => Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "incompatible operand types for -",
+        )),
+    }
+}
+
+pub(super) fn cypher_concat(args: &[Value]) -> Result<Value> {
+    let (Some(left), Some(right)) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(left, Value::Null) || matches!(right, Value::Null) {
+        return Ok(Value::Null);
+    }
+    match (left, right) {
+        (Value::Text(a), Value::Text(b)) => {
+            match (
+                parse_json_container(a.as_str()),
+                parse_json_container(b.as_str()),
+            ) {
+                (Some(JsonValue::Array(mut la)), Some(JsonValue::Array(rb))) => {
+                    la.extend(rb);
+                    Ok(render_json(&JsonValue::Array(la)))
+                }
+                (Some(JsonValue::Array(mut la)), None) => {
+                    la.push(JsonValue::String(b.as_str().to_owned()));
+                    Ok(render_json(&JsonValue::Array(la)))
+                }
+                (None, Some(JsonValue::Array(rb))) => {
+                    let mut out = Vec::with_capacity(rb.len() + 1);
+                    out.push(JsonValue::String(a.as_str().to_owned()));
+                    out.extend(rb);
+                    Ok(render_json(&JsonValue::Array(out)))
+                }
+                _ => Ok(Value::build_text(format!("{}{}", a.as_str(), b.as_str()))),
+            }
+        }
+        (Value::Text(a), other) => {
+            if let Some(JsonValue::Array(mut list)) = parse_json_container(a.as_str()) {
+                list.push(to_comparison_json(other));
+                Ok(render_json(&JsonValue::Array(list)))
+            } else {
+                Ok(Value::build_text(format!(
+                    "{}{}",
+                    a.as_str(),
+                    format_scalar(other)
+                )))
+            }
+        }
+        (other, Value::Text(b)) => {
+            if let Some(JsonValue::Array(list)) = parse_json_container(b.as_str()) {
+                let mut out = Vec::with_capacity(list.len() + 1);
+                out.push(to_comparison_json(other));
+                out.extend(list);
+                Ok(render_json(&JsonValue::Array(out)))
+            } else {
+                Ok(Value::build_text(format!(
+                    "{}{}",
+                    format_scalar(other),
+                    b.as_str()
+                )))
+            }
+        }
+        _ => Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "incompatible operand types for concatenation",
+        )),
+    }
+}
+
+pub(super) fn cypher_div(args: &[Value]) -> Result<Value> {
+    let (Some(left), Some(right)) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(left, Value::Null) || matches!(right, Value::Null) {
+        return Ok(Value::Null);
+    }
+    match (left, right) {
+        (Value::Numeric(Numeric::Integer(a)), Value::Numeric(Numeric::Integer(b))) => {
+            if *b == 0 {
+                return Err(cypher_limbo_error(
+                    STATUS_DIVISION_BY_ZERO,
+                    "division by zero",
+                ));
+            }
+            a.checked_div(*b)
+                .map(Value::from_i64)
+                .ok_or_else(|| cypher_limbo_error(STATUS_DATA_EXCEPTION, "integer overflow in /"))
+        }
+        (Value::Numeric(a), Value::Numeric(b)) => {
+            let denom = numeric_f64(*b);
+            if denom == 0.0 {
+                return Err(cypher_limbo_error(
+                    STATUS_DIVISION_BY_ZERO,
+                    "division by zero",
+                ));
+            }
+            Ok(Value::from_f64(numeric_f64(*a) / denom))
+        }
+        _ => Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "incompatible operand types for /",
+        )),
+    }
+}
+
+pub(super) fn split(args: &[Value]) -> Result<Value> {
+    let (Some(input), Some(delimiter)) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(input, Value::Null) || matches!(delimiter, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let Value::Text(text) = input else {
+        return Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "split() requires string input",
+        ));
+    };
+    let text = text.as_str();
+    let parts: Vec<JsonValue> = match delimiter {
+        Value::Text(delim) => {
+            let delim_str = delim.as_str();
+            if let Some(JsonValue::Array(delims)) = parse_json_container(delim_str) {
+                let needles = delims
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        cypher_limbo_error(
+                            STATUS_DATA_EXCEPTION,
+                            "split() delimiter list must contain strings",
+                        )
+                    })?;
+                split_multi(text, &needles)
+                    .into_iter()
+                    .map(JsonValue::String)
+                    .collect()
+            } else if delim_str.is_empty() {
+                text.chars()
+                    .map(|ch| JsonValue::String(ch.to_string()))
+                    .collect()
+            } else {
+                text.split(delim_str)
+                    .map(|part| JsonValue::String(part.to_owned()))
+                    .collect()
+            }
+        }
+        _ => {
+            return Err(cypher_limbo_error(
+                STATUS_DATA_EXCEPTION,
+                "split() requires string or string-list delimiter",
+            ));
+        }
+    };
+    Ok(render_json(&JsonValue::Array(parts)))
+}
+
+fn numeric_f64(value: Numeric) -> f64 {
+    match value {
+        Numeric::Integer(v) => v as f64,
+        Numeric::Float(v) => f64::from(v),
+    }
+}
+
+fn format_scalar(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Numeric(Numeric::Integer(v)) => v.to_string(),
+        Value::Numeric(Numeric::Float(v)) => f64::from(*v).to_string(),
+        Value::Text(text) => text.as_str().to_owned(),
+        Value::Blob(bytes) => format!("{bytes:?}"),
+    }
+}
+
+fn parse_json_container(text: &str) -> Option<JsonValue> {
+    let trimmed = text.trim();
+    if !(trimmed.starts_with('[') || trimmed.starts_with('{')) {
+        return None;
+    }
+    serde_json::from_str(trimmed).ok()
+}
+
+fn to_comparison_json(value: &Value) -> JsonValue {
+    match value {
+        Value::Null => JsonValue::Null,
+        Value::Numeric(Numeric::Integer(v)) => JsonValue::from(*v),
+        Value::Numeric(Numeric::Float(v)) => {
+            serde_json::Number::from_f64(f64::from(*v)).map_or(JsonValue::Null, JsonValue::Number)
+        }
+        Value::Text(text) => parse_json_container(text.as_str())
+            .unwrap_or_else(|| JsonValue::String(text.as_str().to_owned())),
+        Value::Blob(bytes) => JsonValue::Array(bytes.iter().map(|b| JsonValue::from(*b)).collect()),
+    }
+}
+
+fn deep_equal(left: &JsonValue, right: &JsonValue) -> Option<bool> {
+    match (left, right) {
+        (JsonValue::Null, _) | (_, JsonValue::Null) => None,
+        (JsonValue::Bool(a), JsonValue::Bool(b)) => Some(a == b),
+        (JsonValue::Number(a), JsonValue::Number(b)) => {
+            if let (Some(ia), Some(ib)) = (a.as_i64(), b.as_i64()) {
+                Some(ia == ib)
+            } else {
+                Some(a.as_f64() == b.as_f64())
+            }
+        }
+        (JsonValue::String(a), JsonValue::String(b)) => Some(a == b),
+        (JsonValue::Array(la), JsonValue::Array(rb)) => {
+            if la.len() != rb.len() {
+                return Some(false);
+            }
+            let mut indeterminate = false;
+            for (a, b) in la.iter().zip(rb.iter()) {
+                match deep_equal(a, b) {
+                    Some(false) => return Some(false),
+                    None => indeterminate = true,
+                    Some(true) => {}
+                }
+            }
+            if indeterminate {
+                None
+            } else {
+                Some(true)
+            }
+        }
+        (JsonValue::Object(ma), JsonValue::Object(mb)) => {
+            if ma.len() != mb.len() {
+                return Some(false);
+            }
+            let mut indeterminate = false;
+            for (key, va) in ma {
+                let Some(vb) = mb.get(key) else {
+                    return Some(false);
+                };
+                match deep_equal(va, vb) {
+                    Some(false) => return Some(false),
+                    None => indeterminate = true,
+                    Some(true) => {}
+                }
+            }
+            if indeterminate {
+                None
+            } else {
+                Some(true)
+            }
+        }
+        _ => Some(false),
+    }
+}
+
+fn render_json(value: &JsonValue) -> Value {
+    Value::build_text(value.to_string())
+}
+
+fn split_multi(text: &str, needles: &[String]) -> Vec<String> {
+    if needles.is_empty() {
+        return vec![text.to_owned()];
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while cursor <= text.len() {
+        let rest = &text[cursor..];
+        let mut best: Option<(usize, usize)> = None;
+        for needle in needles {
+            if needle.is_empty() {
+                continue;
+            }
+            if let Some(pos) = rest.find(needle.as_str()) {
+                match best {
+                    None => best = Some((pos, needle.len())),
+                    Some((best_pos, best_len))
+                        if pos < best_pos || (pos == best_pos && needle.len() > best_len) =>
+                    {
+                        best = Some((pos, needle.len()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match best {
+            Some((pos, len)) => {
+                out.push(rest[..pos].to_owned());
+                cursor += pos + len;
+            }
+            None => {
+                out.push(rest.to_owned());
+                break;
+            }
+        }
+    }
+    out
+}
