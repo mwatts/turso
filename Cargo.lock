@@ -7881,6 +7881,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tursograph"
+version = "0.9.0-pre.10"
+dependencies = [
+ "anyhow",
+ "clap",
+ "turso_core",
+ "turso_graph_frontend",
+ "turso_sqlite",
+]
+
+[[package]]
 name = "tursopg"
 version = "0.9.0-pre.10"
 dependencies = [

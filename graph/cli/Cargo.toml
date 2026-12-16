@@ -1,0 +1,22 @@
+[package]
+name = "tursograph"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone Cypher graph CLI for Turso (mirrors tursopg)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tursograph"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+turso_core = { workspace = true }
+turso_graph_frontend = { workspace = true }
+turso_sqlite = { workspace = true }

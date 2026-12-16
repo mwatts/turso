@@ -47,6 +47,7 @@ members = [
     "graph/cypher",
     "graph/runtime",
     "graph/frontend",
+    "graph/cli",
     "graph/tests",
     "serverless/rust",
     "serverless/rust/conformance",
