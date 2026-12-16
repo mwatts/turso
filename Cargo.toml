@@ -42,6 +42,9 @@ members = [
     "postgres/tz",
     "postgres/tz/generator",
     "postgres/tests",
+    "graph/ir",
+    "graph/cypher",
+    "graph/runtime",
     "serverless/rust",
     "serverless/rust/conformance",
     "serverless/rust/differential",
@@ -151,6 +154,9 @@ turso_pg_parser = { path = "postgres/parser", version = "0.9.0-pre.10" }
 turso_pg_scanner = { path = "postgres/scanner", version = "0.9.0-pre.10" }
 turso_pg_server = { path = "postgres/server", version = "0.9.0-pre.10" }
 turso_pg_tz = { path = "postgres/tz", version = "0.9.0-pre.10" }
+turso_graph_ir = { path = "graph/ir", version = "0.9.0-pre.10" }
+turso_graph_cypher = { path = "graph/cypher", version = "0.9.0-pre.10" }
+turso_graph_runtime = { path = "graph/runtime", version = "0.9.0-pre.10" }
 sql_generation = { path = "sql_generation" }
 turso-dbhash = { path = "tools/dbhash" }
 strum = { version = "0.26", features = ["derive"] }
@@ -186,6 +192,9 @@ fallible-iterator = "0.3.0"
 allocator-api2 = "0.4"
 getrandom = "0.4.2"
 pg_query = "18.1"
+pest = "2.8"
+pest_derive = "2.8"
+toml = "0.8.22"
 
 criterion = "0.5.0"
 codspeed-criterion-compat = "4.2.1"

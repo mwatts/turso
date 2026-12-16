@@ -1,0 +1,28 @@
+[package]
+name = "turso_graph_runtime"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Derived adjacency and traversal runtime for Turso graph queries"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+thiserror.workspace = true
+turso_graph_ir = { workspace = true }
+
+[dev-dependencies]
+divan = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+toml.workspace = true
+turso_macros = { workspace = true }
+
+[[bench]]
+name = "graph_shapes"
+harness = false
