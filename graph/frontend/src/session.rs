@@ -18,6 +18,7 @@ use crate::dialect::GRAPH_DIALECT_NAME;
 use crate::error::{Error, Result};
 use crate::functions::register_attach_functions;
 use crate::hooks::{CachedSnapshot, ExpandEstimate, FreshnessStamp, GraphSessionState};
+use crate::lower::{compile_explain_query, compile_read_query, is_mutation_query, LowerOptions};
 use crate::schema_init;
 use crate::schema_state::{schema_state, RegisteredGraph, SchemaState};
 use crate::statement::{DeferredStep, GraphStatement};
@@ -248,6 +249,73 @@ impl GraphConnection {
         Ok(GraphStatement::from_core(core_stmt, schema, state))
     }
 
+    /// Compiles a read-only Cypher query directly into `turso_ast::Select`
+    /// and prepares it via `Connection::prepare_ast_stmt` (zero SQL string
+    /// round-trips).
+    pub fn prepare_cypher(&self, graph_name: &str, cypher: &str) -> Result<GraphStatement> {
+        let query = turso_graph_cypher::parse(cypher)?;
+        if is_mutation_query(&query) {
+            return Err(Error::catalog(
+                "mutating Cypher statements must run through `execute_cypher`",
+            ));
+        }
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?;
+        let select = compile_read_query(graph, &query, self.lower_options())?;
+        let core_stmt = self.conn.prepare_ast_stmt(ast::Stmt::Select(select))?;
+        let schema = self.conn.current_schema();
+        Ok(GraphStatement::from_core(core_stmt, schema, state))
+    }
+
+    /// Executes any Cypher read or mutation query against `graph_name` and
+    /// collects result rows.
+    pub fn execute_cypher(&self, graph_name: &str, cypher: &str) -> Result<Vec<Vec<Value>>> {
+        let query = turso_graph_cypher::parse(cypher)?;
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?
+            .clone();
+        if is_mutation_query(&query) {
+            let rows = crate::lower::mutation::execute_mutation(
+                &self.conn,
+                &graph,
+                &query,
+                self.lower_options(),
+            )?;
+            self.session.invalidate_snapshots();
+            Ok(rows)
+        } else {
+            let select = compile_read_query(&graph, &query, self.lower_options())?;
+            let core_stmt = self.conn.prepare_ast_stmt(ast::Stmt::Select(select))?;
+            let schema = self.conn.current_schema();
+            let mut stmt = GraphStatement::from_core(core_stmt, schema, state);
+            stmt.run_collect_rows()
+        }
+    }
+
+    /// Runs `EXPLAIN QUERY PLAN` (text or `FORMAT=JSON`) on a read-only Cypher
+    /// query compiled directly to `turso_ast`.
+    pub fn explain_cypher(
+        &self,
+        graph_name: &str,
+        cypher: &str,
+        json_format: bool,
+    ) -> Result<Vec<Vec<Value>>> {
+        let query = turso_graph_cypher::parse(cypher)?;
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?;
+        let cmd = compile_explain_query(graph, &query, self.lower_options(), json_format)?;
+        let core_stmt = self.conn.prepare_translated_cmd(cmd, cypher)?;
+        let schema = self.conn.current_schema();
+        let mut stmt = GraphStatement::from_core(core_stmt, schema, state);
+        stmt.run_collect_rows()
+    }
+
     /// Prepares raw SQLite SQL directly against the underlying connection.
     pub fn prepare_sqlite(&self, sql: &str) -> Result<GraphStatement> {
         let core_stmt = self.conn.prepare_sqlite(sql)?;
@@ -299,6 +367,12 @@ impl GraphConnection {
     /// Clears all cached CSR snapshots on this session.
     pub fn clear_snapshots(&self) {
         self.session.invalidate_snapshots();
+    }
+
+    fn lower_options(&self) -> LowerOptions {
+        LowerOptions {
+            use_typed_calls: self.mode == GraphHostMode::DialectPinned,
+        }
     }
 
     fn require_persistent_mode(&self, operation: &str) -> Result<()> {

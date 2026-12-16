@@ -15,6 +15,7 @@ mod dialect;
 mod error;
 mod functions;
 mod hooks;
+mod lower;
 mod open;
 mod schema_init;
 mod schema_state;

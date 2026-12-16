@@ -772,7 +772,7 @@ fn insert_role_row(
     Ok(())
 }
 
-fn next_id(conn: &Arc<Connection>) -> Result<i64> {
+pub(crate) fn next_id(conn: &Arc<Connection>) -> Result<i64> {
     let mut stmt = conn.prepare_internal(format!("SELECT nextval('{SEQ_NAME}')"))?;
     let rows = stmt.run_collect_rows()?;
     let Some(first_row) = rows.first() else {
@@ -822,7 +822,7 @@ pub(crate) fn reload_dialect_schema(conn: &Arc<Connection>) -> Result<()> {
     }
 }
 
-fn with_write_tx<T>(conn: &Arc<Connection>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn with_write_tx<T>(conn: &Arc<Connection>, f: impl FnOnce() -> Result<T>) -> Result<T> {
     if conn.get_auto_commit() {
         let mut begin = conn.prepare_engine_schema_statement("BEGIN IMMEDIATE")?;
         begin.run_ignore_rows()?;
