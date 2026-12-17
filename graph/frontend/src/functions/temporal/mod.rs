@@ -13,10 +13,12 @@ use crate::error::{cypher_limbo_error, STATUS_DATA_EXCEPTION};
 use duration::{add_months_days, parse_dur, Dur};
 pub(super) use duration::{
     duration_add, duration_between, duration_get, duration_make, duration_neg, duration_parse,
+    try_duration_scale,
 };
 use parse::{
-    build_temporal_from_map, coerce_temporal_kind, parse_temporal, parse_temporal_kind,
-    render_offset, render_temporal, resolve_zone, resolve_zone_at_utc, temporal_epoch_secs_nanos,
+    build_temporal_from_map, build_temporal_from_map_with_tz_mode, coerce_temporal_kind,
+    parse_temporal, parse_temporal_kind, render_offset, render_temporal, resolve_zone,
+    resolve_zone_at_utc, temporal_epoch_secs_nanos,
 };
 
 #[derive(Debug, Clone)]
@@ -147,7 +149,7 @@ pub(super) fn temporal_truncate(args: &[Value]) -> Result<Value> {
             Temporal::LocalDateTime(_) => "localdatetime",
             Temporal::ZonedDateTime { .. } => "datetime",
         });
-        truncated = build_temporal_from_map(target_kind, &map)?;
+        truncated = build_temporal_from_map_with_tz_mode(target_kind, &map, false)?;
     } else if let Some(target_kind) = kind_override {
         truncated = coerce_temporal_kind(target_kind, truncated)?;
     }
@@ -190,7 +192,7 @@ pub(super) fn temporal_get(args: &[Value]) -> Result<Value> {
         })),
         "day" => Ok(date.map_or(Value::Null, |d| Value::from_i64(i64::from(d.day())))),
         "ordinalday" => Ok(date.map_or(Value::Null, |d| Value::from_i64(i64::from(d.ordinal())))),
-        "dayofweek" => Ok(date.map_or(Value::Null, |d| {
+        "dayofweek" | "weekday" => Ok(date.map_or(Value::Null, |d| {
             Value::from_i64(i64::from(d.weekday().number_from_monday()))
         })),
         "hour" => Ok(time.map_or(Value::Null, |t| Value::from_i64(i64::from(t.hour())))),
@@ -205,6 +207,13 @@ pub(super) fn temporal_get(args: &[Value]) -> Result<Value> {
         "nanosecond" => {
             Ok(time.map_or(Value::Null, |t| Value::from_i64(i64::from(t.nanosecond()))))
         }
+        "offsetminutes" => match temporal {
+            Temporal::OffsetTime { offset_secs, .. }
+            | Temporal::ZonedDateTime { offset_secs, .. } => {
+                Ok(Value::from_i64(i64::from(offset_secs) / 60))
+            }
+            _ => Ok(Value::Null),
+        },
         "offsetseconds" => match temporal {
             Temporal::OffsetTime { offset_secs, .. }
             | Temporal::ZonedDateTime { offset_secs, .. } => {
@@ -257,13 +266,29 @@ pub(super) fn temporal_now(args: &[Value]) -> Result<Value> {
         _ => "datetime",
     };
     let tz_name = match args.get(1) {
-        Some(Value::Text(z)) => Some(z.as_str()),
+        Some(Value::Null) => return Ok(Value::Null),
+        Some(Value::Text(z)) => {
+            let trimmed = z.as_str().trim();
+            if trimmed.starts_with('{') {
+                if let Ok(JsonValue::Object(map)) = serde_json::from_str::<JsonValue>(trimmed) {
+                    match map.get("timezone") {
+                        Some(JsonValue::Null) => return Ok(Value::Null),
+                        Some(JsonValue::String(tz)) => Some(tz.clone()),
+                        _ => None,
+                    }
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
         _ => None,
     };
     let now_utc = Utc::now();
     let utc_secs = now_utc.timestamp();
     let sub_nanos = now_utc.timestamp_subsec_nanos();
-    let (offset_secs, zone_name) = match tz_name {
+    let (offset_secs, zone_name) = match tz_name.as_deref() {
         Some(name) => {
             let (off, canon) = resolve_zone_at_utc(name, utc_secs)?;
             (off, canon)
@@ -303,6 +328,104 @@ pub(super) fn datetime_add_duration(args: &[Value]) -> Result<Value> {
 
 pub(super) fn datetime_sub_duration(args: &[Value]) -> Result<Value> {
     shift_temporal_args(args, -1)
+}
+
+/// Compares two temporal strings under OpenCypher ordering semantics (`<`, `<=`,
+/// `>`, `>=`).
+///
+/// Returns `None` if either operand is not a temporal value, `Some(None)` if
+/// both are temporal values of incompatible types, and `Some(Some(ord))` when
+/// comparable.
+pub(super) fn try_temporal_cmp(left: &str, right: &str) -> Option<Option<std::cmp::Ordering>> {
+    let a = parse_temporal(left).ok()?;
+    let b = parse_temporal(right).ok()?;
+    let ord = match (a, b) {
+        (Temporal::Date(da), Temporal::Date(db)) => Some(da.cmp(&db)),
+        (Temporal::LocalTime(ta), Temporal::LocalTime(tb)) => Some(ta.cmp(&tb)),
+        (Temporal::LocalDateTime(da), Temporal::LocalDateTime(db)) => Some(da.cmp(&db)),
+        (
+            Temporal::OffsetTime {
+                time: ta,
+                offset_secs: oa,
+            },
+            Temporal::OffsetTime {
+                time: tb,
+                offset_secs: ob,
+            },
+        ) => {
+            let ua = i64::from(ta.num_seconds_from_midnight()) - i64::from(oa);
+            let ub = i64::from(tb.num_seconds_from_midnight()) - i64::from(ob);
+            Some(
+                ua.cmp(&ub)
+                    .then_with(|| ta.nanosecond().cmp(&tb.nanosecond())),
+            )
+        }
+        (
+            Temporal::ZonedDateTime {
+                local: da,
+                offset_secs: oa,
+                ..
+            },
+            Temporal::ZonedDateTime {
+                local: db,
+                offset_secs: ob,
+                ..
+            },
+        ) => {
+            let ua = da.and_utc().timestamp() - i64::from(oa);
+            let ub = db.and_utc().timestamp() - i64::from(ob);
+            Some(ua.cmp(&ub).then_with(|| {
+                da.and_utc()
+                    .timestamp_subsec_nanos()
+                    .cmp(&db.and_utc().timestamp_subsec_nanos())
+            }))
+        }
+        _ => None,
+    };
+    Some(ord)
+}
+
+/// Encodes a Cypher temporal string into a prefix-free sortable byte key
+/// implementing OpenCypher total ordering (instant order for zoned types,
+/// calendar/clock order for local types).
+pub(super) fn try_temporal_sort_key(raw: &str) -> Option<Vec<u8>> {
+    let parsed = parse_temporal(raw).ok()?;
+    let mut out = Vec::with_capacity(20);
+    match parsed {
+        Temporal::ZonedDateTime {
+            local, offset_secs, ..
+        } => {
+            out.push(0x09);
+            let utc_secs = local.and_utc().timestamp() - i64::from(offset_secs);
+            out.extend_from_slice(&((utc_secs as u64) ^ (1u64 << 63)).to_be_bytes());
+            out.extend_from_slice(&local.and_utc().timestamp_subsec_nanos().to_be_bytes());
+            out.extend_from_slice(&((offset_secs as u32) ^ (1u32 << 31)).to_be_bytes());
+        }
+        Temporal::LocalDateTime(dt) => {
+            out.push(0x0A);
+            let secs = dt.and_utc().timestamp();
+            out.extend_from_slice(&((secs as u64) ^ (1u64 << 63)).to_be_bytes());
+            out.extend_from_slice(&dt.and_utc().timestamp_subsec_nanos().to_be_bytes());
+        }
+        Temporal::OffsetTime { time, offset_secs } => {
+            out.push(0x0B);
+            let utc_secs = i64::from(time.num_seconds_from_midnight()) - i64::from(offset_secs);
+            out.extend_from_slice(&((utc_secs as u64) ^ (1u64 << 63)).to_be_bytes());
+            out.extend_from_slice(&time.nanosecond().to_be_bytes());
+            out.extend_from_slice(&((offset_secs as u32) ^ (1u32 << 31)).to_be_bytes());
+        }
+        Temporal::LocalTime(time) => {
+            out.push(0x0C);
+            out.extend_from_slice(&time.num_seconds_from_midnight().to_be_bytes());
+            out.extend_from_slice(&time.nanosecond().to_be_bytes());
+        }
+        Temporal::Date(date) => {
+            out.push(0x0D);
+            let days = date.num_days_from_ce();
+            out.extend_from_slice(&((days as u32) ^ (1u32 << 31)).to_be_bytes());
+        }
+    }
+    Some(out)
 }
 
 fn shift_temporal_args(args: &[Value], sign: i64) -> Result<Value> {

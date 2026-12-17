@@ -557,7 +557,12 @@ pub(super) fn eval_mutation_return(
         let mut order_by = Vec::new();
         for sort in &proj.order_by {
             let expr = lower_expr(&sort.expression.value, &mut outer_scope)?;
-            order_by.push(sorted_col(expr, sort.descending));
+            let sort_key = outer_scope.cypher_call(
+                crate::functions::FUNC_CYPHER_SORT_KEY,
+                "cypher_sort_key",
+                vec![expr],
+            );
+            order_by.push(sorted_col(sort_key, sort.descending));
         }
         let limit = match (&proj.limit, &proj.skip) {
             (Some(lim), Some(skip)) => Some(ast::Limit {
@@ -768,7 +773,12 @@ pub(super) fn eval_mutation_return(
                 Some(col_name) => qual("_ret", &col_name),
                 None => lower_expr(&sort.expression.value, &mut scope)?,
             };
-            order_by.push(sorted_col(expr, sort.descending));
+            let sort_key = scope.cypher_call(
+                crate::functions::FUNC_CYPHER_SORT_KEY,
+                "cypher_sort_key",
+                vec![expr],
+            );
+            order_by.push(sorted_col(sort_key, sort.descending));
         }
         let limit = match (&proj.limit, &proj.skip) {
             (Some(lim), Some(skip)) => Some(ast::Limit {

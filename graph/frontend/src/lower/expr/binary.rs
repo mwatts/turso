@@ -82,9 +82,16 @@ pub(super) fn lower_binary(
         | BinaryOperator::GreaterOrEqual => {
             let l = lower_expr(left, scope)?;
             let r = lower_expr(right, scope)?;
-            if matches!(left, Expression::List(_) | Expression::Map(_))
-                || matches!(right, Expression::List(_) | Expression::Map(_))
-            {
+            if is_definitely_numeric(left) && is_definitely_numeric(right) {
+                let sql_op = match op {
+                    BinaryOperator::Less => ast::Operator::Less,
+                    BinaryOperator::LessOrEqual => ast::Operator::LessEquals,
+                    BinaryOperator::Greater => ast::Operator::Greater,
+                    BinaryOperator::GreaterOrEqual => ast::Operator::GreaterEquals,
+                    _ => unreachable!(),
+                };
+                Ok(bin(l, sql_op, r))
+            } else {
                 let op_txt = match op {
                     BinaryOperator::Less => "<",
                     BinaryOperator::LessOrEqual => "<=",
@@ -97,15 +104,6 @@ pub(super) fn lower_binary(
                     "cypher_compare",
                     vec![lit_text(op_txt), l, r],
                 ))
-            } else {
-                let sql_op = match op {
-                    BinaryOperator::Less => ast::Operator::Less,
-                    BinaryOperator::LessOrEqual => ast::Operator::LessEquals,
-                    BinaryOperator::Greater => ast::Operator::Greater,
-                    BinaryOperator::GreaterOrEqual => ast::Operator::GreaterEquals,
-                    _ => unreachable!(),
-                };
-                Ok(bin(l, sql_op, r))
             }
         }
         BinaryOperator::Add => {

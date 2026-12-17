@@ -10,8 +10,26 @@ use crate::error::{cypher_limbo_error, STATUS_DATA_EXCEPTION};
 use super::Temporal;
 
 pub(super) fn parse_temporal_kind(kind: &str, raw: &str) -> Result<Temporal> {
+    let kind_lc = kind.to_ascii_lowercase();
+    let trimmed = raw.trim();
+    // For explicit `localtime` / `time` parsing, try time-only parsing first so
+    // compact 4-digit times like `2140` or `2140-02` are not mistaken for dates.
+    if (kind_lc == "localtime" || kind_lc == "time") && !trimmed.contains('T') {
+        if let Ok((time_str, offset_opt, _)) = split_time_and_zone(trimmed) {
+            if let Ok(time) = parse_time(time_str) {
+                return match kind_lc.as_str() {
+                    "localtime" => Ok(Temporal::LocalTime(time)),
+                    "time" => Ok(Temporal::OffsetTime {
+                        time,
+                        offset_secs: offset_opt.unwrap_or(0),
+                    }),
+                    _ => unreachable!(),
+                };
+            }
+        }
+    }
     let parsed = parse_temporal(raw)?;
-    match (kind.to_ascii_lowercase().as_str(), parsed) {
+    match (kind_lc.as_str(), parsed) {
         ("date", Temporal::Date(d)) => Ok(Temporal::Date(d)),
         ("date", Temporal::LocalDateTime(dt) | Temporal::ZonedDateTime { local: dt, .. }) => {
             Ok(Temporal::Date(dt.date()))
@@ -28,7 +46,23 @@ pub(super) fn parse_temporal_kind(kind: &str, raw: &str) -> Result<Temporal> {
             time,
             offset_secs: 0,
         }),
-        ("localdatetime", Temporal::LocalDateTime(dt)) => Ok(Temporal::LocalDateTime(dt)),
+        (
+            "time",
+            Temporal::ZonedDateTime {
+                local, offset_secs, ..
+            },
+        ) => Ok(Temporal::OffsetTime {
+            time: local.time(),
+            offset_secs,
+        }),
+        ("time", Temporal::LocalDateTime(local)) => Ok(Temporal::OffsetTime {
+            time: local.time(),
+            offset_secs: 0,
+        }),
+        ("localdatetime", Temporal::LocalDateTime(dt))
+        | ("localdatetime", Temporal::ZonedDateTime { local: dt, .. }) => {
+            Ok(Temporal::LocalDateTime(dt))
+        }
         ("localdatetime", Temporal::Date(d)) => Ok(Temporal::LocalDateTime(NaiveDateTime::new(
             d,
             NaiveTime::from_hms_opt(0, 0, 0).expect("midnight"),
@@ -139,6 +173,22 @@ fn parse_date(text: &str) -> Result<NaiveDate> {
             }
         }
     }
+    // Compact ordinal date: YYYYDDD (7 digits)
+    if text.len() == 7 && text.bytes().all(|b| b.is_ascii_digit()) {
+        if let (Ok(year), Ok(ord)) = (text[..4].parse::<i32>(), text[4..].parse::<u32>()) {
+            if let Some(date) = NaiveDate::from_yo_opt(year, ord) {
+                return Ok(date);
+            }
+        }
+    }
+    // Compact year-month: YYYYMM (6 digits)
+    if text.len() == 6 && text.bytes().all(|b| b.is_ascii_digit()) {
+        if let (Ok(year), Ok(month)) = (text[..4].parse::<i32>(), text[4..].parse::<u32>()) {
+            if let Some(date) = NaiveDate::from_ymd_opt(year, month, 1) {
+                return Ok(date);
+            }
+        }
+    }
     // Year-only: YYYY
     if text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit()) {
         if let Ok(year) = text.parse::<i32>() {
@@ -223,6 +273,7 @@ fn parse_offset(text: &str) -> Result<i32> {
     let body = &text[1..];
     let parts: Vec<&str> = body.split(':').collect();
     let (hours, mins, secs) = match parts.as_slice() {
+        [hh] if hh.len() == 2 => (hh.parse::<i32>().ok(), Some(0), Some(0)),
         [hh] if hh.len() == 4 => (
             hh[..2].parse::<i32>().ok(),
             hh[2..].parse::<i32>().ok(),
@@ -417,6 +468,14 @@ pub(super) fn build_temporal_from_map(
     kind: &str,
     map: &serde_json::Map<String, JsonValue>,
 ) -> Result<Temporal> {
+    build_temporal_from_map_with_tz_mode(kind, map, true)
+}
+
+pub(super) fn build_temporal_from_map_with_tz_mode(
+    kind: &str,
+    map: &serde_json::Map<String, JsonValue>,
+    convert_tz: bool,
+) -> Result<Temporal> {
     let kind_lc = kind.to_ascii_lowercase();
     let base_dt = map
         .get("datetime")
@@ -505,11 +564,11 @@ pub(super) fn build_temporal_from_map(
         }
     };
 
-    let inherited_date = base_d
+    let mut inherited_date = base_d
         .as_ref()
         .and_then(extract_date)
         .or_else(|| base_dt.as_ref().and_then(extract_date));
-    let inherited_time = base_t
+    let mut inherited_time = base_t
         .as_ref()
         .and_then(extract_time)
         .or_else(|| base_dt.as_ref().and_then(extract_time));
@@ -517,6 +576,54 @@ pub(super) fn build_temporal_from_map(
         .as_ref()
         .and_then(extract_zone)
         .or_else(|| base_dt.as_ref().and_then(extract_zone));
+
+    // When `convert_tz` is true and a zoned base value (`time` or `datetime`)
+    // is re-targeted to a new `timezone`, Cypher converts the instant into the
+    // target timezone BEFORE applying any explicit component overrides in `map`.
+    let converted_zone = if convert_tz {
+        if let (Some(spec), Some((old_off, _))) = (tz_str, &inherited_zone) {
+            if kind_lc == "datetime" {
+                let eff_date = match inherited_date {
+                    Some(d) => Some(d),
+                    None => build_date_from_map(map, None)?,
+                };
+                if let (Some(d), Some(t)) = (eff_date, inherited_time) {
+                    let utc_secs =
+                        NaiveDateTime::new(d, t).and_utc().timestamp() - i64::from(*old_off);
+                    let (new_off, new_name) = resolve_zone_at_utc(spec, utc_secs)?;
+                    let shifted = NaiveDateTime::new(d, t)
+                        + chrono::Duration::seconds(i64::from(new_off) - i64::from(*old_off));
+                    if inherited_date.is_some() {
+                        inherited_date = Some(shifted.date());
+                    }
+                    inherited_time = Some(shifted.time());
+                    Some((new_off, new_name))
+                } else {
+                    None
+                }
+            } else if kind_lc == "time" {
+                if let Some(t) = inherited_time {
+                    let ref_date = inherited_date
+                        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2000, 1, 1).unwrap());
+                    let new_off =
+                        resolve_offset_or_zero(Some(spec), NaiveDateTime::new(ref_date, t))?;
+                    let (shifted, _) = t.overflowing_add_signed(chrono::Duration::seconds(
+                        i64::from(new_off) - i64::from(*old_off),
+                    ));
+                    inherited_time = Some(shifted);
+                    Some((new_off, None))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let date_opt = build_date_from_map(map, inherited_date)?;
     let time = build_time_from_map(map, inherited_time)?;
@@ -534,11 +641,12 @@ pub(super) fn build_temporal_from_map(
         }
         "localtime" => Ok(Temporal::LocalTime(time)),
         "time" => {
-            let offset_secs = match tz_str {
-                Some(spec) => {
+            let offset_secs = match (converted_zone, tz_str) {
+                (Some((off, _)), _) => off,
+                (None, Some(spec)) => {
                     resolve_offset_or_zero(Some(spec), NaiveDateTime::new(default_date, time))?
                 }
-                None => inherited_zone.map_or(0, |(off, _)| off),
+                (None, None) => inherited_zone.map_or(0, |(off, _)| off),
             };
             Ok(Temporal::OffsetTime { time, offset_secs })
         }
@@ -559,9 +667,10 @@ pub(super) fn build_temporal_from_map(
                 )
             })?;
             let local = NaiveDateTime::new(d, time);
-            let (offset_secs, zone_name) = match tz_str {
-                Some(spec) => resolve_zone(Some(spec), local)?,
-                None => inherited_zone.unwrap_or((0, None)),
+            let (offset_secs, zone_name) = match (converted_zone, tz_str) {
+                (Some(z), _) => z,
+                (None, Some(spec)) => resolve_zone(Some(spec), local)?,
+                (None, None) => inherited_zone.unwrap_or((0, None)),
             };
             Ok(Temporal::ZonedDateTime {
                 local,
@@ -585,7 +694,10 @@ fn build_date_from_map(
         return Ok(None);
     }
 
-    if let Some(week) = opt_map_i64(map, "week") {
+    if let Some(week) = opt_map_i64(map, "week").or_else(|| {
+        opt_map_i64(map, "dayOfWeek")
+            .and_then(|_| inherited.map(|d| i64::from(d.iso_week().week())))
+    }) {
         let week_year =
             year_opt.unwrap_or_else(|| i64::from(inherited.unwrap().iso_week().year())) as i32;
         let default_dow = inherited.map_or(1u32, |d| d.weekday().number_from_monday());
@@ -687,7 +799,16 @@ fn build_time_from_map(
             },
             |v| v as u64,
         );
-        let us = opt_map_i64(map, "microsecond").map_or(0, |v| v as u64);
+        let us = opt_map_i64(map, "microsecond").map_or_else(
+            || {
+                if map.contains_key("nanosecond") {
+                    (base_ns % 1_000_000) / 1_000
+                } else {
+                    0
+                }
+            },
+            |v| v as u64,
+        );
         let ns = opt_map_i64(map, "nanosecond").map_or(0, |v| v as u64);
         (ms * 1_000_000 + us * 1_000 + ns) as u32
     } else {

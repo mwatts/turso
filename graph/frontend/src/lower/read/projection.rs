@@ -619,17 +619,87 @@ impl<'a> StageBuilder<'a> {
         };
 
         let mut order_by = Vec::with_capacity(proj.order_by.len());
-        for sort in &proj.order_by {
-            let expr = if let Expression::Variable(v) = &sort.expression.value {
-                if let Some(aliased) = alias_map.get(v) {
-                    aliased.clone()
-                } else {
-                    lower_expr(&sort.expression.value, &mut self.scope)?
+        if !proj.order_by.is_empty() {
+            // Collect projected expressions and direct entity projections for
+            // ORDER BY alias shadowing and DISTINCT / aggregation scope checks.
+            let mut projected_entities: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut entity_renames: Vec<(String, VarBinding)> = Vec::new();
+            let mut projected_exprs: Vec<(&Expression, String)> = Vec::new();
+            let mut has_star = false;
+            for (idx, item) in proj.items.iter().enumerate() {
+                match item {
+                    ProjectionItem::All(_) => has_star = true,
+                    ProjectionItem::Expression { expression, alias } => {
+                        let col_alias = projection_alias(expression, alias.as_ref(), idx);
+                        if let Expression::Variable(v) = &expression.value {
+                            if let Some(binding) = self.scope.vars.get(v) {
+                                if matches!(
+                                    binding,
+                                    VarBinding::OwnedNode { .. }
+                                        | VarBinding::OwnedEdge { .. }
+                                        | VarBinding::AdoptedNode { .. }
+                                        | VarBinding::AdoptedEdge { .. }
+                                        | VarBinding::Path { .. }
+                                ) {
+                                    projected_entities.insert(col_alias.clone());
+                                    if col_alias != *v {
+                                        entity_renames.push((col_alias.clone(), binding.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        projected_exprs.push((&expression.value, col_alias));
+                    }
                 }
-            } else {
-                lower_expr(&sort.expression.value, &mut self.scope)?
-            };
-            order_by.push(sorted_col(expr, sort.descending));
+            }
+
+            // Temporarily overlay projected aliases into scope so:
+            // - `RETURN n.num AS n ORDER BY n + 2` resolves `n` to the alias
+            // - `RETURN a AS n ORDER BY n.name` resolves `n` to the entity
+            let saved_vars = self.scope.vars.clone();
+            for (alias_name, aliased_expr) in alias_map {
+                if !projected_entities.contains(alias_name) {
+                    self.scope.vars.insert(
+                        alias_name.clone(),
+                        VarBinding::Scalar {
+                            expr: aliased_expr.clone(),
+                        },
+                    );
+                }
+            }
+            for (new_name, binding) in entity_renames {
+                self.scope.vars.insert(new_name, binding);
+            }
+
+            let sort_result = (|| -> Result<()> {
+                for sort in &proj.order_by {
+                    let rewritten =
+                        rewrite_projected_exprs(&sort.expression.value, &projected_exprs);
+                    if (proj.distinct || has_agg) && !has_star {
+                        let mut sort_vars = Vec::new();
+                        collect_expr_vars(&rewritten, &mut sort_vars);
+                        for v in sort_vars {
+                            if !alias_map.contains_key(&v) && !projected_entities.contains(&v) {
+                                return Err(crate::error::Error::cypher(
+                                    crate::error::STATUS_SYNTAX_ERROR,
+                                    format!("UndefinedVariable: `{v}` is not in scope in ORDER BY"),
+                                ));
+                            }
+                        }
+                    }
+                    let expr = lower_expr(&rewritten, &mut self.scope)?;
+                    let sort_key = self.scope.cypher_call(
+                        crate::functions::FUNC_CYPHER_SORT_KEY,
+                        "cypher_sort_key",
+                        vec![expr],
+                    );
+                    order_by.push(sorted_col(sort_key, sort.descending));
+                }
+                Ok(())
+            })();
+            self.scope.vars = saved_vars;
+            sort_result?;
         }
 
         let limit = match (&proj.limit, &proj.skip) {
@@ -861,5 +931,198 @@ pub(super) fn projection_alias(
             }
         }
         _ => format!("col_{idx}"),
+    }
+}
+
+fn rewrite_projected_exprs(expr: &Expression, projected: &[(&Expression, String)]) -> Expression {
+    for (proj_expr, alias) in projected {
+        if expr_eq_ignore_span(expr, proj_expr) {
+            return Expression::Variable(alias.clone());
+        }
+    }
+    match expr {
+        Expression::Property { entity, name } => Expression::Property {
+            entity: Box::new(Spanned::new(
+                rewrite_projected_exprs(&entity.value, projected),
+                entity.span,
+            )),
+            name: name.clone(),
+        },
+        Expression::Binary {
+            left,
+            operator,
+            right,
+        } => Expression::Binary {
+            left: Box::new(Spanned::new(
+                rewrite_projected_exprs(&left.value, projected),
+                left.span,
+            )),
+            operator: *operator,
+            right: Box::new(Spanned::new(
+                rewrite_projected_exprs(&right.value, projected),
+                right.span,
+            )),
+        },
+        Expression::Unary { operator, operand } => Expression::Unary {
+            operator: *operator,
+            operand: Box::new(Spanned::new(
+                rewrite_projected_exprs(&operand.value, projected),
+                operand.span,
+            )),
+        },
+        Expression::Index { base, index } => Expression::Index {
+            base: Box::new(Spanned::new(
+                rewrite_projected_exprs(&base.value, projected),
+                base.span,
+            )),
+            index: Box::new(Spanned::new(
+                rewrite_projected_exprs(&index.value, projected),
+                index.span,
+            )),
+        },
+        Expression::Function {
+            name,
+            distinct,
+            star,
+            arguments,
+        } => Expression::Function {
+            name: name.clone(),
+            distinct: *distinct,
+            star: *star,
+            arguments: arguments
+                .iter()
+                .map(|a| Spanned::new(rewrite_projected_exprs(&a.value, projected), a.span))
+                .collect(),
+        },
+        Expression::Case {
+            subject,
+            branches,
+            default,
+        } => Expression::Case {
+            subject: subject.as_ref().map(|s| {
+                Box::new(Spanned::new(
+                    rewrite_projected_exprs(&s.value, projected),
+                    s.span,
+                ))
+            }),
+            branches: branches
+                .iter()
+                .map(|(c, t)| {
+                    (
+                        Spanned::new(rewrite_projected_exprs(&c.value, projected), c.span),
+                        Spanned::new(rewrite_projected_exprs(&t.value, projected), t.span),
+                    )
+                })
+                .collect(),
+            default: default.as_ref().map(|d| {
+                Box::new(Spanned::new(
+                    rewrite_projected_exprs(&d.value, projected),
+                    d.span,
+                ))
+            }),
+        },
+        Expression::List(items) => Expression::List(
+            items
+                .iter()
+                .map(|i| Spanned::new(rewrite_projected_exprs(&i.value, projected), i.span))
+                .collect(),
+        ),
+        Expression::Map(entries) => Expression::Map(
+            entries
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        Spanned::new(rewrite_projected_exprs(&v.value, projected), v.span),
+                    )
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn expr_eq_ignore_span(a: &Expression, b: &Expression) -> bool {
+    match (a, b) {
+        (Expression::Variable(x), Expression::Variable(y)) => x == y,
+        (Expression::Literal(x), Expression::Literal(y)) => x == y,
+        (Expression::Parameter(x), Expression::Parameter(y)) => x == y,
+        (
+            Expression::Property {
+                entity: ea,
+                name: na,
+            },
+            Expression::Property {
+                entity: eb,
+                name: nb,
+            },
+        ) => na.value == nb.value && expr_eq_ignore_span(&ea.value, &eb.value),
+        (
+            Expression::Binary {
+                left: la,
+                operator: oa,
+                right: ra,
+            },
+            Expression::Binary {
+                left: lb,
+                operator: ob,
+                right: rb,
+            },
+        ) => {
+            oa == ob
+                && expr_eq_ignore_span(&la.value, &lb.value)
+                && expr_eq_ignore_span(&ra.value, &rb.value)
+        }
+        (
+            Expression::Unary {
+                operator: oa,
+                operand: xa,
+            },
+            Expression::Unary {
+                operator: ob,
+                operand: xb,
+            },
+        ) => oa == ob && expr_eq_ignore_span(&xa.value, &xb.value),
+        (
+            Expression::Index {
+                base: ba,
+                index: ia,
+            },
+            Expression::Index {
+                base: bb,
+                index: ib,
+            },
+        ) => expr_eq_ignore_span(&ba.value, &bb.value) && expr_eq_ignore_span(&ia.value, &ib.value),
+        (
+            Expression::Function {
+                name: na,
+                distinct: da,
+                star: sa,
+                arguments: aa,
+            },
+            Expression::Function {
+                name: nb,
+                distinct: db,
+                star: sb,
+                arguments: ab,
+            },
+        ) => {
+            na.value.eq_ignore_ascii_case(&nb.value)
+                && da == db
+                && sa == sb
+                && aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(x, y)| expr_eq_ignore_span(&x.value, &y.value))
+        }
+        (Expression::List(la), Expression::List(lb)) => {
+            la.len() == lb.len()
+                && la
+                    .iter()
+                    .zip(lb.iter())
+                    .all(|(x, y)| expr_eq_ignore_span(&x.value, &y.value))
+        }
+        _ => false,
     }
 }

@@ -226,6 +226,22 @@ pub(super) fn cypher_div(args: &[Value]) -> Result<Value> {
             // Cypher float division follows IEEE 754 (returns +/-Infinity or NaN on / 0.0).
             Ok(Value::from_f64(numeric_f64(*a) / numeric_f64(*b)))
         }
+        (Value::Text(dur_raw), Value::Numeric(divisor)) => {
+            let d = numeric_f64(*divisor);
+            if d == 0.0 {
+                return Err(cypher_limbo_error(
+                    STATUS_DIVISION_BY_ZERO,
+                    "division by zero",
+                ));
+            }
+            if let Some(res) = super::temporal::try_duration_scale(dur_raw.as_str(), 1.0 / d) {
+                return res;
+            }
+            Err(cypher_limbo_error(
+                STATUS_DATA_EXCEPTION,
+                "incompatible operand types for /",
+            ))
+        }
         _ => Err(cypher_limbo_error(
             STATUS_DATA_EXCEPTION,
             "incompatible operand types for /",
@@ -860,6 +876,9 @@ pub(super) fn cypher_compare(args: &[Value]) -> Result<Value> {
         return Ok(Value::Null);
     }
     let ord = match (left, right) {
+        (Value::Numeric(Numeric::Integer(a)), Value::Numeric(Numeric::Integer(b))) => {
+            Some(a.cmp(b))
+        }
         (Value::Numeric(a), Value::Numeric(b)) => {
             let fa = numeric_f64(*a);
             let fb = numeric_f64(*b);
@@ -867,6 +886,13 @@ pub(super) fn cypher_compare(args: &[Value]) -> Result<Value> {
                 return Ok(Value::from_i64(0));
             }
             fa.partial_cmp(&fb)
+        }
+        (Value::Text(a), Value::Text(b)) => {
+            if let Some(temporal_ord) = super::temporal::try_temporal_cmp(a.as_str(), b.as_str()) {
+                temporal_ord
+            } else {
+                cypher_json_cmp(&to_comparison_json(left), &to_comparison_json(right))
+            }
         }
         _ => cypher_json_cmp(&to_comparison_json(left), &to_comparison_json(right)),
     };
@@ -915,7 +941,13 @@ fn cypher_json_cmp(a: &JsonValue, b: &JsonValue) -> Option<std::cmp::Ordering> {
             let fy = y.as_f64()?;
             fx.partial_cmp(&fy)
         }
-        (JsonValue::String(x), JsonValue::String(y)) => Some(x.cmp(y)),
+        (JsonValue::String(x), JsonValue::String(y)) => {
+            if let Some(temporal_ord) = super::temporal::try_temporal_cmp(x, y) {
+                temporal_ord
+            } else {
+                Some(x.cmp(y))
+            }
+        }
         (JsonValue::Array(la), JsonValue::Array(lb)) => {
             for (ea, eb) in la.iter().zip(lb.iter()) {
                 match cypher_json_cmp(ea, eb) {
@@ -1035,4 +1067,137 @@ fn split_multi(text: &str, needles: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Encodes any Cypher runtime `Value` into a byte-sortable `Value::Blob`
+/// implementing OpenCypher total ordering for `ORDER BY`:
+/// `Map < List < Path < String < Boolean < Number < Temporal < NaN < NULL`.
+pub(super) fn cypher_sort_key(args: &[Value]) -> Result<Value> {
+    let mut out = Vec::with_capacity(16);
+    match args.first() {
+        None | Some(Value::Null) => out.push(0xFF),
+        Some(v) => encode_core_sort_key(v, &mut out),
+    }
+    Ok(Value::Blob(out))
+}
+
+fn encode_core_sort_key(val: &Value, out: &mut Vec<u8>) {
+    match val {
+        Value::Null => out.push(0xFF),
+        Value::Numeric(Numeric::Integer(i)) => encode_number_sort_key(*i as f64, Some(*i), out),
+        Value::Numeric(Numeric::Float(f)) => encode_number_sort_key(f64::from(*f), None, out),
+        Value::Text(t) => encode_text_or_json_sort_key(t.as_str(), out),
+        Value::Blob(b) => {
+            out.push(0x06);
+            encode_escaped_bytes(b, out);
+        }
+    }
+}
+
+fn encode_text_or_json_sort_key(raw: &str, out: &mut Vec<u8>) {
+    if let Some(json) = parse_json_container(raw) {
+        encode_json_sort_key(&json, out);
+        return;
+    }
+    if let Some(temporal_key) = super::temporal::try_temporal_sort_key(raw) {
+        out.extend_from_slice(&temporal_key);
+        return;
+    }
+    out.push(0x06);
+    encode_escaped_bytes(raw.as_bytes(), out);
+}
+
+fn encode_json_sort_key(json: &JsonValue, out: &mut Vec<u8>) {
+    match json {
+        JsonValue::Null => out.push(0xFF),
+        JsonValue::Bool(b) => {
+            out.push(0x07);
+            out.push(u8::from(*b));
+        }
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                encode_number_sort_key(i as f64, Some(i), out);
+            } else {
+                encode_number_sort_key(n.as_f64().unwrap_or(f64::NAN), None, out);
+            }
+        }
+        JsonValue::String(s) => {
+            if let Some(temporal_key) = super::temporal::try_temporal_sort_key(s) {
+                out.extend_from_slice(&temporal_key);
+            } else {
+                out.push(0x06);
+                encode_escaped_bytes(s.as_bytes(), out);
+            }
+        }
+        JsonValue::Array(items) => {
+            out.push(0x04);
+            for item in items {
+                out.push(0x01);
+                encode_json_sort_key(item, out);
+            }
+            out.push(0x00);
+        }
+        JsonValue::Object(map) => {
+            if map.get("nodes").is_some_and(JsonValue::is_array)
+                && map.get("relationships").is_some_and(JsonValue::is_array)
+                && map.len() == 2
+            {
+                out.push(0x05);
+            } else {
+                out.push(0x01);
+            }
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                out.push(0x01);
+                encode_escaped_bytes(k.as_bytes(), out);
+                encode_json_sort_key(&map[k], out);
+            }
+            out.push(0x00);
+        }
+    }
+}
+
+fn encode_number_sort_key(f: f64, exact_i64: Option<i64>, out: &mut Vec<u8>) {
+    if f.is_nan() {
+        out.push(0x0F);
+        return;
+    }
+    out.push(0x08);
+    // Normalize -0.0 to +0.0 so they sort identically.
+    let norm = if f == 0.0 { 0.0 } else { f };
+    let bits = norm.to_bits();
+    let sortable = if (bits >> 63) != 0 {
+        !bits
+    } else {
+        bits ^ (1u64 << 63)
+    };
+    out.extend_from_slice(&sortable.to_be_bytes());
+    let tie: u8 = match exact_i64 {
+        Some(i) => {
+            let roundtrip = norm as i64;
+            if i < roundtrip {
+                0
+            } else if i > roundtrip {
+                2
+            } else {
+                1
+            }
+        }
+        None => 1,
+    };
+    out.push(tie);
+}
+
+fn encode_escaped_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    for &b in bytes {
+        if b == 0x00 {
+            out.push(0x00);
+            out.push(0x01);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(0x00);
+    out.push(0x00);
 }
