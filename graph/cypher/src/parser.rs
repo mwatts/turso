@@ -756,6 +756,7 @@ fn walk_expression(pair: Pair<'_, Rule>) -> Result<Spanned<Expression>, ParseErr
     let value = match pair.as_rule() {
         Rule::expression
         | Rule::or_expression
+        | Rule::xor_expression
         | Rule::and_expression
         | Rule::additive_expression
         | Rule::multiplicative_expression

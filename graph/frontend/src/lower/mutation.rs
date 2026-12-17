@@ -586,6 +586,7 @@ fn exec_set_items(
                 let (table, entity_id) = match entity {
                     BoundValue::Node(id) => (&nodes, *id),
                     BoundValue::Edge(id) => (&edges, *id),
+                    BoundValue::Scalar(Value::Numeric(Numeric::Integer(id))) => (&nodes, *id),
                     BoundValue::Scalar(Value::Null) => continue,
                     BoundValue::Scalar(_) => {
                         return Err(Error::catalog(format!(
@@ -641,7 +642,7 @@ fn exec_set_items(
                 }
                 let mut upd = conn.prepare_internal(format!(
                     "UPDATE {nodes} SET labels = jsonb((SELECT coalesce(json_group_array(label), '[]') \
-                     FROM (SELECT label FROM {labels} WHERE nid = ?1 ORDER BY label))) \
+                     FROM (SELECT label FROM {labels} WHERE nid = ?1 ORDER BY rowid))) \
                      WHERE id = ?1"
                 ))?;
                 upd.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(node_id))?;
@@ -860,11 +861,281 @@ fn eval_mutation_return(
     params: &Parameters,
     options: LowerOptions,
 ) -> Result<(Vec<Vec<Value>>, Vec<turso_graph_ir::ValueType>)> {
+    let has_agg = proj.items.iter().any(|i| {
+        matches!(
+            i,
+            turso_graph_cypher::ProjectionItem::Expression { expression, .. }
+                if contains_aggregate(&expression.value)
+        )
+    });
     if bindings.is_empty() {
+        if has_agg {
+            let mut scope = ExprScope::new(options, Some(graph));
+            let mut cols = Vec::with_capacity(proj.items.len());
+            let mut types = Vec::with_capacity(proj.items.len());
+            for item in &proj.items {
+                if let turso_graph_cypher::ProjectionItem::Expression { expression, .. } = item {
+                    types.push(infer_expr_type(&expression.value, &scope.vars));
+                    let lowered = lower_expr(&expression.value, &mut scope)?;
+                    cols.push(result_col(lowered, None));
+                }
+            }
+            // Empty input table (WHERE 0) so SQLite aggregates yield 0 / NULL / [].
+            let sel = select_from_one(
+                None,
+                one_select(
+                    false,
+                    cols,
+                    Some(ast::FromClause {
+                        select: Box::new(ast::SelectTable::Select {
+                            select: select_from_one(
+                                None,
+                                one_select(
+                                    false,
+                                    vec![result_col(lit_int(1), Some("_empty"))],
+                                    None,
+                                    Some(lit_int(0)),
+                                    None,
+                                ),
+                                Vec::new(),
+                                None,
+                            ),
+                            alias: Some(ast::As::As(crate::lower::ast_builder::name("_e"))),
+                            lateral: false,
+                        }),
+                        joins: Vec::new(),
+                    }),
+                    None,
+                    None,
+                ),
+                Vec::new(),
+                None,
+            );
+            let mut stmt = conn.prepare_ast_stmt(ast::Stmt::Select(sel))?;
+            bind_query_params(&mut stmt, &scope.param_order, params)?;
+            return Ok((stmt.run_collect_rows()?, types));
+        }
         return Ok((Vec::new(), Vec::new()));
     }
     let nodes_tbl = owned_nodes_table(graph_id);
     let edges_tbl = owned_edges_table(graph_id);
+
+    // When the RETURN clause contains an aggregate (e.g. `RETURN count(n)` or
+    // `RETURN k, collect(n.x)`), project raw per-row inputs from each binding
+    // row in `inner`, then evaluate the aggregates and GROUP BY in `outer`!
+    if has_agg {
+        let mut all_vars: Vec<String> = Vec::new();
+        for b in bindings {
+            for k in b.keys() {
+                if !all_vars.contains(k) {
+                    all_vars.push(k.clone());
+                }
+            }
+        }
+        all_vars.sort();
+        let mut shared_params = HashMap::new();
+        let mut shared_param_order = Vec::new();
+        let mut alias_seq = 0usize;
+        let mut row_selects = Vec::with_capacity(bindings.len());
+
+        // Project every variable as (var, _var__props, _var__labels) per binding row.
+        for binding in bindings {
+            let mut scope = ExprScope::new(options, Some(graph));
+            scope.params = std::mem::take(&mut shared_params);
+            scope.param_order = std::mem::take(&mut shared_param_order);
+            scope.alias_seq = alias_seq;
+            let dummy = select_from_one(
+                None,
+                one_select(
+                    false,
+                    vec![result_col(lit_int(1), Some("_one"))],
+                    None,
+                    None,
+                    None,
+                ),
+                Vec::new(),
+                None,
+            );
+            let base = Box::new(ast::SelectTable::Select {
+                select: dummy,
+                alias: Some(ast::As::As(crate::lower::ast_builder::name("_d"))),
+                lateral: false,
+            });
+            let mut joins = Vec::new();
+            let mut cols = Vec::new();
+            for (idx, var_name) in all_vars.iter().enumerate() {
+                let alias = format!("_m{idx}");
+                match binding.get(var_name) {
+                    Some(BoundValue::Node(node_id)) => {
+                        let tbl = table_ref(&nodes_tbl, Some(&alias));
+                        let eq = bin(qual(&alias, "id"), ast::Operator::Equals, lit_int(*node_id));
+                        joins.push(crate::lower::ast_builder::join_left(tbl, eq));
+                        cols.push(result_col(lit_int(*node_id), Some(var_name)));
+                        cols.push(result_col(
+                            qual(&alias, "labels"),
+                            Some(&format!("_{var_name}__labels")),
+                        ));
+                        cols.push(result_col(
+                            qual(&alias, "props"),
+                            Some(&format!("_{var_name}__props")),
+                        ));
+                    }
+                    Some(BoundValue::Edge(edge_id)) => {
+                        let tbl = table_ref(&edges_tbl, Some(&alias));
+                        let eq = bin(qual(&alias, "id"), ast::Operator::Equals, lit_int(*edge_id));
+                        joins.push(crate::lower::ast_builder::join_left(tbl, eq));
+                        cols.push(result_col(lit_int(*edge_id), Some(var_name)));
+                        cols.push(result_col(
+                            qual(&alias, "type"),
+                            Some(&format!("_{var_name}__labels")),
+                        ));
+                        cols.push(result_col(
+                            qual(&alias, "props"),
+                            Some(&format!("_{var_name}__props")),
+                        ));
+                    }
+                    Some(BoundValue::Scalar(val)) => {
+                        cols.push(result_col(core_value_to_ast_expr(val), Some(var_name)));
+                        cols.push(result_col(
+                            lit_null(),
+                            Some(&format!("_{var_name}__labels")),
+                        ));
+                        cols.push(result_col(lit_null(), Some(&format!("_{var_name}__props"))));
+                    }
+                    None => {
+                        cols.push(result_col(lit_null(), Some(var_name)));
+                        cols.push(result_col(
+                            lit_null(),
+                            Some(&format!("_{var_name}__labels")),
+                        ));
+                        cols.push(result_col(lit_null(), Some(&format!("_{var_name}__props"))));
+                    }
+                }
+            }
+            if cols.is_empty() {
+                cols.push(result_col(lit_int(1), Some("_row")));
+            }
+            shared_params = scope.params;
+            shared_param_order = scope.param_order;
+            alias_seq = scope.alias_seq;
+            let from = Some(ast::FromClause {
+                select: base,
+                joins,
+            });
+            row_selects.push(one_select(false, cols, from, None, None));
+        }
+
+        let mut iter = row_selects.into_iter();
+        let first = iter.next().expect("bindings non-empty");
+        let compounds = iter
+            .map(|sel| ast::CompoundSelect {
+                operator: ast::CompoundOperator::UnionAll,
+                select: sel,
+            })
+            .collect();
+        let inner = ast::Select {
+            with: None,
+            body: ast::SelectBody {
+                select: first,
+                compounds,
+            },
+            order_by: Vec::new(),
+            limit: None,
+        };
+
+        let mut outer_scope = ExprScope::new(options, Some(graph));
+        outer_scope.params = shared_params;
+        outer_scope.param_order = shared_param_order;
+        outer_scope.alias_seq = alias_seq;
+        for var_name in &all_vars {
+            let sample = bindings.iter().find_map(|b| b.get(var_name));
+            let binding = match sample {
+                Some(BoundValue::Node(_)) => VarBinding::OwnedNode {
+                    alias: "_ret".to_owned(),
+                    id_col: var_name.clone(),
+                    labels_col: format!("_{var_name}__labels"),
+                    props_col: format!("_{var_name}__props"),
+                    graph_id,
+                },
+                Some(BoundValue::Edge(_)) => VarBinding::OwnedEdge {
+                    alias: "_ret".to_owned(),
+                    id_col: var_name.clone(),
+                    type_col: format!("_{var_name}__labels"),
+                    src_col: var_name.clone(),
+                    dst_col: var_name.clone(),
+                    props_col: format!("_{var_name}__props"),
+                },
+                _ => VarBinding::Scalar {
+                    expr: qual("_ret", var_name),
+                },
+            };
+            outer_scope.vars.insert(var_name.clone(), binding);
+        }
+
+        let mut outer_cols = Vec::with_capacity(proj.items.len());
+        let mut inferred_types = Vec::with_capacity(proj.items.len());
+        let mut non_agg = Vec::new();
+        for (idx, item) in proj.items.iter().enumerate() {
+            if let turso_graph_cypher::ProjectionItem::Expression { expression, alias } = item {
+                let col_name = alias
+                    .as_ref()
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(|| format!("c{idx}"));
+                inferred_types.push(infer_expr_type(&expression.value, &outer_scope.vars));
+                let lowered = lower_expr(&expression.value, &mut outer_scope)?;
+                if !contains_aggregate(&expression.value) {
+                    non_agg.push(lowered.clone());
+                }
+                outer_cols.push(result_col(lowered, Some(&col_name)));
+            }
+        }
+        let group_by = (!non_agg.is_empty()).then_some(ast::GroupBy {
+            exprs: non_agg,
+            having: None,
+        });
+        let mut order_by = Vec::new();
+        for sort in &proj.order_by {
+            let expr = lower_expr(&sort.expression.value, &mut outer_scope)?;
+            order_by.push(sorted_col(expr, sort.descending));
+        }
+        let limit = match (&proj.limit, &proj.skip) {
+            (Some(lim), Some(skip)) => Some(ast::Limit {
+                expr: lower_expr(&lim.value, &mut outer_scope)?,
+                offset: Some(lower_expr(&skip.value, &mut outer_scope)?),
+            }),
+            (Some(lim), None) => Some(ast::Limit {
+                expr: lower_expr(&lim.value, &mut outer_scope)?,
+                offset: None,
+            }),
+            (None, Some(skip)) => Some(ast::Limit {
+                expr: lit_int(-1),
+                offset: Some(lower_expr(&skip.value, &mut outer_scope)?),
+            }),
+            (None, None) => None,
+        };
+        let outer_sel = select_from_one(
+            None,
+            one_select(
+                proj.distinct,
+                outer_cols,
+                Some(ast::FromClause {
+                    select: Box::new(ast::SelectTable::Select {
+                        select: inner,
+                        alias: Some(ast::As::As(crate::lower::ast_builder::name("_ret"))),
+                        lateral: false,
+                    }),
+                    joins: Vec::new(),
+                }),
+                None,
+                group_by,
+            ),
+            order_by,
+            limit,
+        );
+        let mut stmt = conn.prepare_ast_stmt(ast::Stmt::Select(outer_sel))?;
+        bind_query_params(&mut stmt, &outer_scope.param_order, params)?;
+        return Ok((stmt.run_collect_rows()?, inferred_types));
+    }
 
     let mut row_selects = Vec::with_capacity(bindings.len());
     let mut shared_params = HashMap::new();
@@ -1084,13 +1355,12 @@ fn insert_owned_node(
     let nodes = owned_nodes_table(graph_id);
     let labels_tbl = owned_labels_table(graph_id);
 
-    let mut label_names = pat
-        .labels
-        .iter()
-        .map(|l| l.value.clone())
-        .collect::<Vec<_>>();
-    label_names.sort();
-    label_names.dedup();
+    let mut label_names = Vec::with_capacity(pat.labels.len());
+    for l in &pat.labels {
+        if !label_names.contains(&l.value) {
+            label_names.push(l.value.clone());
+        }
+    }
     let labels_json = serde_json::to_string(&label_names).unwrap_or_else(|_| "[]".to_owned());
     let props_json = properties_to_json(conn, graph, graph_id, &pat.properties, binding, params)?;
 

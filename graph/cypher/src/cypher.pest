@@ -117,7 +117,8 @@ projection_all = { "*" }
 projection_item = { expression ~ (AS ~ alias_identifier)? }
 
 expression = { or_expression }
-or_expression = { and_expression ~ ((or_op | xor_op) ~ and_expression)* }
+or_expression = { xor_expression ~ (or_op ~ xor_expression)* }
+xor_expression = { and_expression ~ (xor_op ~ and_expression)* }
 or_op = { OR }
 xor_op = @{ ^"xor" ~ !ident_char }
 and_expression = { not_expression ~ (and_op ~ not_expression)* }

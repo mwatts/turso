@@ -52,6 +52,11 @@ pub(super) fn cypher_add(args: &[Value]) -> Result<Value> {
             Ok(Value::from_f64(numeric_f64(*a) + numeric_f64(*b)))
         }
         (Value::Text(a), Value::Text(b)) => {
+            if let Some(res) =
+                super::temporal::try_temporal_add_or_sub(a.as_str(), b.as_str(), false)
+            {
+                return res;
+            }
             if let (Some(JsonValue::Array(mut la)), Some(JsonValue::Array(rb))) = (
                 parse_json_container(a.as_str()),
                 parse_json_container(b.as_str()),
@@ -116,6 +121,17 @@ pub(super) fn cypher_sub(args: &[Value]) -> Result<Value> {
             .ok_or_else(|| cypher_limbo_error(STATUS_DATA_EXCEPTION, "integer overflow in -")),
         (Value::Numeric(a), Value::Numeric(b)) => {
             Ok(Value::from_f64(numeric_f64(*a) - numeric_f64(*b)))
+        }
+        (Value::Text(a), Value::Text(b)) => {
+            if let Some(res) =
+                super::temporal::try_temporal_add_or_sub(a.as_str(), b.as_str(), true)
+            {
+                return res;
+            }
+            Err(cypher_limbo_error(
+                STATUS_DATA_EXCEPTION,
+                "incompatible operand types for -",
+            ))
         }
         _ => Err(cypher_limbo_error(
             STATUS_DATA_EXCEPTION,
@@ -367,6 +383,39 @@ pub(super) fn cypher_to_boolean(args: &[Value]) -> Result<Value> {
         },
         _ => Ok(Value::Null),
     }
+}
+
+pub(super) fn cypher_prop_get(args: &[Value]) -> Result<Value> {
+    let (Some(base), Some(Value::Text(prop))) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(base, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let prop_name = prop.as_str();
+    let Value::Text(raw) = base else {
+        return Ok(Value::Null);
+    };
+    let text = raw.as_str();
+    if let Some(JsonValue::Object(map)) = parse_json_container(text) {
+        return Ok(match map.get(prop_name) {
+            None | Some(JsonValue::Null) => Value::Null,
+            Some(JsonValue::Bool(b)) => Value::from_i64(i64::from(*b)),
+            Some(JsonValue::Number(n)) => {
+                if let Some(i) = n.as_i64() {
+                    Value::from_i64(i)
+                } else {
+                    Value::from_f64(n.as_f64().unwrap_or(0.0))
+                }
+            }
+            Some(JsonValue::String(s)) => Value::build_text(s.clone()),
+            Some(other) => Value::build_text(other.to_string()),
+        });
+    }
+    if let Some(res) = super::temporal::try_temporal_or_duration_get(text, prop_name) {
+        return res;
+    }
+    Ok(Value::Null)
 }
 
 fn numeric_f64(value: Numeric) -> f64 {

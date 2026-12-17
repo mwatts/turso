@@ -10,10 +10,11 @@ use turso_graph_cypher::{
 
 use crate::error::{Error, Result};
 use crate::functions::{
-    FUNC_CYPHER_ADD, FUNC_CYPHER_CONCAT, FUNC_CYPHER_DIV, FUNC_CYPHER_EQUALS, FUNC_CYPHER_RANGE,
-    FUNC_CYPHER_REVERSE, FUNC_CYPHER_SUB, FUNC_CYPHER_TO_BOOLEAN, FUNC_DATETIME_ADD_DURATION,
-    FUNC_DATETIME_SUB_DURATION, FUNC_DURATION_BETWEEN, FUNC_DURATION_MAKE, FUNC_DURATION_PARSE,
-    FUNC_SPLIT, FUNC_TEMPORAL_MAKE, FUNC_TEMPORAL_NOW, FUNC_TEMPORAL_PARSE, FUNC_TEMPORAL_TRUNCATE,
+    FUNC_CYPHER_ADD, FUNC_CYPHER_CONCAT, FUNC_CYPHER_DIV, FUNC_CYPHER_EQUALS, FUNC_CYPHER_PROP_GET,
+    FUNC_CYPHER_RANGE, FUNC_CYPHER_REVERSE, FUNC_CYPHER_SUB, FUNC_CYPHER_TO_BOOLEAN,
+    FUNC_DATETIME_ADD_DURATION, FUNC_DATETIME_SUB_DURATION, FUNC_DURATION_BETWEEN,
+    FUNC_DURATION_MAKE, FUNC_DURATION_PARSE, FUNC_SPLIT, FUNC_TEMPORAL_MAKE, FUNC_TEMPORAL_NOW,
+    FUNC_TEMPORAL_PARSE, FUNC_TEMPORAL_TRUNCATE,
 };
 use crate::lower::ast_builder::{
     and_all, bin, cte, exists, fn_call, fn_call_star, fn_call_with_distinct, id, is_not_null,
@@ -58,6 +59,13 @@ pub(crate) enum VarBinding {
         start_col: String,
         end_col: String,
         source_name: String,
+    },
+    /// Bound path variable `p = (a)-[:R]->(b)` represented as a JSON object
+    /// `{"nodes":[...],"relationships":[...]}`.
+    Path {
+        nodes_expr: Box<ast::Expr>,
+        rels_expr: Box<ast::Expr>,
+        hops_expr: Box<ast::Expr>,
     },
     /// Scalar / projected column (from `WITH`, `UNWIND`, `CALL`, or quantifier).
     Scalar { expr: Box<ast::Expr> },
@@ -159,6 +167,9 @@ pub(crate) fn lower_expr(expr: &Expression, scope: &mut ExprScope<'_>) -> Result
             right,
         } => lower_binary(&left.value, *operator, &right.value, scope),
         Expression::Unary { operator, operand } => {
+            if matches!(operator, UnaryOperator::Not) {
+                validate_boolean_operand(&operand.value)?;
+            }
             let inner = lower_expr(&operand.value, scope)?;
             Ok(match operator {
                 UnaryOperator::Not => unary(ast::UnaryOperator::Not, inner),
@@ -334,6 +345,7 @@ pub(crate) fn infer_expr_type(
             Some(VarBinding::OwnedEdge { .. } | VarBinding::AdoptedEdge { .. }) => {
                 turso_graph_ir::ValueType::Relationship
             }
+            Some(VarBinding::Path { .. }) => turso_graph_ir::ValueType::Path,
             _ => turso_graph_ir::ValueType::Any,
         },
         Expression::Function { name, .. } => {
@@ -436,6 +448,19 @@ fn lower_variable(var: &str, scope: &ExprScope<'_>) -> Result<Box<ast::Expr>> {
         | Some(VarBinding::OwnedEdge { alias, id_col, .. })
         | Some(VarBinding::AdoptedNode { alias, id_col, .. })
         | Some(VarBinding::AdoptedEdge { alias, id_col, .. }) => Ok(qual(alias, id_col)),
+        Some(VarBinding::Path {
+            nodes_expr,
+            rels_expr,
+            ..
+        }) => Ok(fn_call(
+            "json_object",
+            vec![
+                lit_text("nodes"),
+                fn_call("json", vec![nodes_expr.clone()]),
+                lit_text("relationships"),
+                fn_call("json", vec![rels_expr.clone()]),
+            ],
+        )),
         Some(VarBinding::Scalar { expr }) => Ok(expr.clone()),
         None => Ok(id(var)),
     }
@@ -469,7 +494,11 @@ fn lower_property(
         }
     }
     let base = lower_expr(entity, scope)?;
-    Ok(fn_call("json_extract", vec![base, json_path_literal(prop)]))
+    Ok(scope.cypher_call(
+        FUNC_CYPHER_PROP_GET,
+        "cypher_prop_get",
+        vec![base, lit_text(prop)],
+    ))
 }
 
 fn lower_index(
@@ -568,6 +597,7 @@ fn lower_slice(
         preds.push(bin(qual(&alias, "key"), ast::Operator::Less, norm_to));
     }
 
+    let safe_base = safe_json_array_expr(base_expr.clone());
     let sel = select_from_one(
         None,
         one_select(
@@ -583,7 +613,7 @@ fn lower_slice(
                 None,
             )],
             Some(ast::FromClause {
-                select: table_call("json_each", vec![base_expr.clone()], Some(&alias)),
+                select: table_call("json_each", vec![safe_base], Some(&alias)),
                 joins: Vec::new(),
             }),
             and_all(preds),
@@ -594,8 +624,19 @@ fn lower_slice(
     );
     Ok(Box::new(ast::Expr::Case {
         base: None,
-        when_then_pairs: vec![(is_null(base_expr), lit_null())],
-        else_expr: Some(subquery(sel)),
+        when_then_pairs: vec![(
+            bin(
+                fn_call("json_valid", vec![base_expr.clone()]),
+                ast::Operator::And,
+                bin(
+                    fn_call("json_type", vec![base_expr]),
+                    ast::Operator::Equals,
+                    lit_text("array"),
+                ),
+            ),
+            subquery(sel),
+        )],
+        else_expr: Some(lit_null()),
     }))
 }
 
@@ -621,6 +662,7 @@ fn lower_list_comprehension(
     };
     restore_var(scope, var, prev);
 
+    let safe_list = safe_json_array_expr(list_expr.clone());
     let sel = select_from_one(
         None,
         one_select(
@@ -633,7 +675,7 @@ fn lower_list_comprehension(
                 None,
             )],
             Some(ast::FromClause {
-                select: table_call("json_each", vec![list_expr.clone()], Some(&alias)),
+                select: table_call("json_each", vec![safe_list], Some(&alias)),
                 joins: Vec::new(),
             }),
             pred_expr,
@@ -644,8 +686,19 @@ fn lower_list_comprehension(
     );
     Ok(Box::new(ast::Expr::Case {
         base: None,
-        when_then_pairs: vec![(is_null(list_expr), lit_null())],
-        else_expr: Some(subquery(sel)),
+        when_then_pairs: vec![(
+            bin(
+                fn_call("json_valid", vec![list_expr.clone()]),
+                ast::Operator::And,
+                bin(
+                    fn_call("json_type", vec![list_expr]),
+                    ast::Operator::Equals,
+                    lit_text("array"),
+                ),
+            ),
+            subquery(sel),
+        )],
+        else_expr: Some(lit_null()),
     }))
 }
 
@@ -765,17 +818,27 @@ fn lower_binary(
     scope: &mut ExprScope<'_>,
 ) -> Result<Box<ast::Expr>> {
     match op {
-        BinaryOperator::Or => Ok(bin(
-            lower_expr(left, scope)?,
-            ast::Operator::Or,
-            lower_expr(right, scope)?,
-        )),
-        BinaryOperator::And => Ok(bin(
-            lower_expr(left, scope)?,
-            ast::Operator::And,
-            lower_expr(right, scope)?,
-        )),
+        BinaryOperator::Or => {
+            validate_boolean_operand(left)?;
+            validate_boolean_operand(right)?;
+            Ok(bin(
+                lower_expr(left, scope)?,
+                ast::Operator::Or,
+                lower_expr(right, scope)?,
+            ))
+        }
+        BinaryOperator::And => {
+            validate_boolean_operand(left)?;
+            validate_boolean_operand(right)?;
+            Ok(bin(
+                lower_expr(left, scope)?,
+                ast::Operator::And,
+                lower_expr(right, scope)?,
+            ))
+        }
         BinaryOperator::Xor => {
+            validate_boolean_operand(left)?;
+            validate_boolean_operand(right)?;
             let l = lower_expr(left, scope)?;
             let r = lower_expr(right, scope)?;
             Ok(bin(
@@ -918,6 +981,7 @@ fn lower_binary(
                 }));
             }
             let r = lower_expr(right, scope)?;
+            let safe_r = safe_json_array_expr(r.clone());
             let in_alias = scope.fresh_alias("in");
             let sub = select_from_one(
                 None,
@@ -925,7 +989,7 @@ fn lower_binary(
                     false,
                     vec![result_col(lit_int(1), None)],
                     Some(ast::FromClause {
-                        select: table_call("json_each", vec![r.clone()], Some(&in_alias)),
+                        select: table_call("json_each", vec![safe_r], Some(&in_alias)),
                         joins: Vec::new(),
                     }),
                     Some(bin(qual(&in_alias, "value"), ast::Operator::Equals, l)),
@@ -936,8 +1000,19 @@ fn lower_binary(
             );
             Ok(Box::new(ast::Expr::Case {
                 base: None,
-                when_then_pairs: vec![(is_null(r), lit_null())],
-                else_expr: Some(exists(sub)),
+                when_then_pairs: vec![(
+                    bin(
+                        fn_call("json_valid", vec![r.clone()]),
+                        ast::Operator::And,
+                        bin(
+                            fn_call("json_type", vec![r]),
+                            ast::Operator::Equals,
+                            lit_text("array"),
+                        ),
+                    ),
+                    exists(sub),
+                )],
+                else_expr: Some(lit_null()),
             }))
         }
         BinaryOperator::JsonGet => Ok(bin(
@@ -1190,13 +1265,20 @@ fn lower_function(
         }
         "collect" => {
             let lowered = lower_args(arguments, scope)?;
-            Ok(fn_call(
-                "coalesce",
-                vec![
-                    fn_call_with_distinct("json_group_array", lowered, distinct),
-                    lit_text("[]"),
-                ],
-            ))
+            let filter_clause = lowered.first().map(|arg| is_not_null(arg.clone()));
+            let agg = Box::new(ast::Expr::FunctionCall {
+                name: crate::lower::ast_builder::name("json_group_array"),
+                distinctness: distinct.then_some(ast::Distinctness::Distinct),
+                args: lowered,
+                order_by: Vec::new(),
+                within_group: Vec::new(),
+                filter_over: ast::FunctionTail {
+                    filter_clause,
+                    over_clause: None,
+                },
+                schema_expr: ast::SchemaExprCall(None),
+            });
+            Ok(fn_call("coalesce", vec![agg, lit_text("[]")]))
         }
         "range" => {
             let args = lower_args(arguments, scope)?;
@@ -1362,12 +1444,53 @@ fn lower_function(
                 ))
             }
         }
+        "nodes" => {
+            let arg = arguments
+                .first()
+                .ok_or_else(|| Error::catalog("nodes() requires 1 argument"))?;
+            if let Expression::Variable(var) = &arg.value {
+                if let Some(VarBinding::Path { nodes_expr, .. }) = scope.vars.get(var) {
+                    return Ok(nodes_expr.clone());
+                }
+            }
+            let p = lower_expr(&arg.value, scope)?;
+            Ok(fn_call("json_extract", vec![p, lit_text("$.nodes")]))
+        }
+        "relationships" => {
+            let arg = arguments
+                .first()
+                .ok_or_else(|| Error::catalog("relationships() requires 1 argument"))?;
+            if let Expression::Variable(var) = &arg.value {
+                if let Some(VarBinding::Path { rels_expr, .. }) = scope.vars.get(var) {
+                    return Ok(rels_expr.clone());
+                }
+            }
+            let p = lower_expr(&arg.value, scope)?;
+            Ok(fn_call(
+                "json_extract",
+                vec![p, lit_text("$.relationships")],
+            ))
+        }
+        "length" => {
+            let arg = arguments
+                .first()
+                .ok_or_else(|| Error::catalog("length() requires 1 argument"))?;
+            if let Expression::Variable(var) = &arg.value {
+                if let Some(VarBinding::Path { hops_expr, .. }) = scope.vars.get(var) {
+                    return Ok(hops_expr.clone());
+                }
+            }
+            let v = lower_expr(&arg.value, scope)?;
+            Ok(fn_call("length", vec![v]))
+        }
         "date.truncate"
         | "time.truncate"
         | "localtime.truncate"
         | "datetime.truncate"
         | "localdatetime.truncate" => {
-            let args = lower_args(arguments, scope)?;
+            let kind = lc.strip_suffix(".truncate").unwrap_or("datetime");
+            let mut args = vec![lit_text(kind)];
+            args.extend(lower_args(arguments, scope)?);
             Ok(scope.cypher_call(FUNC_TEMPORAL_TRUNCATE, "temporal_truncate", args))
         }
         "duration" => {
@@ -1383,6 +1506,21 @@ fn lower_function(
         }
         "duration.between" => {
             let args = lower_args(arguments, scope)?;
+            Ok(scope.cypher_call(FUNC_DURATION_BETWEEN, "duration_between", args))
+        }
+        "duration.inmonths" => {
+            let mut args = lower_args(arguments, scope)?;
+            args.push(lit_text("months"));
+            Ok(scope.cypher_call(FUNC_DURATION_BETWEEN, "duration_between", args))
+        }
+        "duration.indays" => {
+            let mut args = lower_args(arguments, scope)?;
+            args.push(lit_text("days"));
+            Ok(scope.cypher_call(FUNC_DURATION_BETWEEN, "duration_between", args))
+        }
+        "duration.inseconds" => {
+            let mut args = lower_args(arguments, scope)?;
+            args.push(lit_text("seconds"));
             Ok(scope.cypher_call(FUNC_DURATION_BETWEEN, "duration_between", args))
         }
         "datetime_add_duration" => {
@@ -1451,8 +1589,9 @@ fn lower_quantifier(
     let pred_expr = lower_expr(predicate, scope)?;
     restore_var(scope, var, prev);
 
+    let safe_list = safe_json_array_expr(list_expr.clone());
     let from = Some(ast::FromClause {
-        select: table_call("json_each", vec![list_expr.clone()], Some(&q_alias)),
+        select: table_call("json_each", vec![safe_list], Some(&q_alias)),
         joins: Vec::new(),
     });
     let result = match kind {
@@ -1517,8 +1656,19 @@ fn lower_quantifier(
     };
     Ok(Box::new(ast::Expr::Case {
         base: None,
-        when_then_pairs: vec![(is_null(list_expr), lit_null())],
-        else_expr: Some(result),
+        when_then_pairs: vec![(
+            bin(
+                fn_call("json_valid", vec![list_expr.clone()]),
+                ast::Operator::And,
+                bin(
+                    fn_call("json_type", vec![list_expr]),
+                    ast::Operator::Equals,
+                    lit_text("array"),
+                ),
+            ),
+            result,
+        )],
+        else_expr: Some(lit_null()),
     }))
 }
 
@@ -1545,6 +1695,37 @@ fn restore_var(scope: &mut ExprScope<'_>, var: &str, prev: Option<VarBinding>) {
         None => {
             scope.vars.remove(var);
         }
+    }
+}
+
+fn safe_json_array_expr(expr: Box<ast::Expr>) -> Box<ast::Expr> {
+    Box::new(ast::Expr::Case {
+        base: None,
+        when_then_pairs: vec![(
+            bin(
+                fn_call("json_valid", vec![expr.clone()]),
+                ast::Operator::And,
+                bin(
+                    fn_call("json_type", vec![expr.clone()]),
+                    ast::Operator::Equals,
+                    lit_text("array"),
+                ),
+            ),
+            expr,
+        )],
+        else_expr: Some(lit_text("[]")),
+    })
+}
+
+fn validate_boolean_operand(expr: &Expression) -> Result<()> {
+    match expr {
+        Expression::Literal(Literal::Integer(_) | Literal::Real(_) | Literal::Text(_))
+        | Expression::List(_)
+        | Expression::Map(_) => Err(Error::cypher(
+            crate::error::STATUS_SYNTAX_ERROR,
+            "InvalidArgumentType: boolean operator requires boolean or null operands",
+        )),
+        _ => Ok(()),
     }
 }
 

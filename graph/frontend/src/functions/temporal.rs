@@ -275,31 +275,65 @@ pub(super) fn duration_between(args: &[Value]) -> Result<Value> {
     };
     let start = parse_temporal(start_raw.as_str())?;
     let end = parse_temporal(end_raw.as_str())?;
-    let dur = match (start, end) {
-        (Temporal::Date(a), Temporal::Date(b)) => {
-            let days = (b - a).num_days();
-            match mode {
-                "inMonths" => {
-                    let months = i64::from(b.year() - a.year()) * 12
-                        + i64::from(b.month() as i32 - a.month() as i32);
-                    Dur::normalize(months, 0, 0, 0)
-                }
-                "inDays" => Dur::normalize(0, days, 0, 0),
-                _ => Dur::normalize(0, days, 0, 0),
-            }
-        }
-        (a, b) => {
-            let (sa, na) = temporal_epoch_secs_nanos(&a)?;
-            let (sb, nb) = temporal_epoch_secs_nanos(&b)?;
-            let diff_secs = sb - sa;
-            let diff_nanos = nb - na;
-            match mode {
-                "inDays" => Dur::normalize(0, diff_secs / 86_400, 0, 0),
-                _ => Dur::normalize(0, 0, diff_secs, diff_nanos),
-            }
-        }
-    };
+    let dur = compute_duration_between(&start, &end, mode)?;
     Ok(Value::build_text(dur.render()))
+}
+
+pub(super) fn try_temporal_add_or_sub(
+    left: &str,
+    right: &str,
+    subtract: bool,
+) -> Option<Result<Value>> {
+    // Duration +/- Duration
+    if let (Some(da), Some(db)) = (Dur::parse(left), Dur::parse(right)) {
+        let sign = if subtract { -1 } else { 1 };
+        return Some(Ok(Value::build_text(
+            Dur::normalize(
+                da.months + sign * db.months,
+                da.days + sign * db.days,
+                da.seconds + sign * db.seconds,
+                da.nanos + sign * db.nanos,
+            )
+            .render(),
+        )));
+    }
+    // Temporal +/- Duration
+    if Dur::parse(right).is_some() && parse_temporal(left).is_ok() {
+        let args = [
+            Value::build_text(left.to_owned()),
+            Value::build_text(right.to_owned()),
+        ];
+        return Some(if subtract {
+            datetime_sub_duration(&args)
+        } else {
+            datetime_add_duration(&args)
+        });
+    }
+    // Duration + Temporal (commutative addition only)
+    if !subtract && Dur::parse(left).is_some() && parse_temporal(right).is_ok() {
+        let args = [
+            Value::build_text(right.to_owned()),
+            Value::build_text(left.to_owned()),
+        ];
+        return Some(datetime_add_duration(&args));
+    }
+    None
+}
+
+pub(super) fn try_temporal_or_duration_get(raw: &str, prop: &str) -> Option<Result<Value>> {
+    if Dur::parse(raw).is_some() {
+        return Some(duration_get(&[
+            Value::build_text(raw.to_owned()),
+            Value::build_text(prop.to_owned()),
+        ]));
+    }
+    if parse_temporal(raw).is_ok() {
+        return Some(temporal_get(&[
+            Value::build_text(raw.to_owned()),
+            Value::build_text(prop.to_owned()),
+        ]));
+    }
+    None
 }
 
 pub(super) fn temporal_parse(args: &[Value]) -> Result<Value> {
@@ -321,65 +355,46 @@ pub(super) fn temporal_make(args: &[Value]) -> Result<Value> {
     };
     let map: serde_json::Map<String, JsonValue> = serde_json::from_str(spec_raw.as_str())
         .map_err(|_| cypher_limbo_error(STATUS_DATA_EXCEPTION, "temporal_make expects JSON map"))?;
-    let year = map.get("year").and_then(JsonValue::as_i64).unwrap_or(1) as i32;
-    let month = map.get("month").and_then(JsonValue::as_u64).unwrap_or(1) as u32;
-    let day = map.get("day").and_then(JsonValue::as_u64).unwrap_or(1) as u32;
-    let hour = map.get("hour").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
-    let minute = map.get("minute").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
-    let second = map.get("second").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
-    let nano = map
-        .get("millisecond")
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(0)
-        * 1_000_000
-        + map
-            .get("microsecond")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0)
-            * 1_000
-        + map
-            .get("nanosecond")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
-    let date = NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| {
-        cypher_limbo_error(STATUS_DATA_EXCEPTION, "invalid calendar date components")
-    })?;
-    let time = NaiveTime::from_hms_nano_opt(hour, minute, second, nano as u32)
-        .ok_or_else(|| cypher_limbo_error(STATUS_DATA_EXCEPTION, "invalid time components"))?;
-    let tz_str = map.get("timezone").and_then(JsonValue::as_str);
-    let value = match kind.as_str().to_ascii_lowercase().as_str() {
-        "date" => Temporal::Date(date),
-        "localtime" => Temporal::LocalTime(time),
-        "time" => {
-            let offset_secs = resolve_offset_or_zero(tz_str, NaiveDateTime::new(date, time))?;
-            Temporal::OffsetTime { time, offset_secs }
-        }
-        "localdatetime" => Temporal::LocalDateTime(NaiveDateTime::new(date, time)),
-        "datetime" => {
-            let local = NaiveDateTime::new(date, time);
-            let (offset_secs, zone_name) = resolve_zone(tz_str, local)?;
-            Temporal::ZonedDateTime {
-                local,
-                offset_secs,
-                zone_name,
-            }
-        }
-        other => {
-            return Err(cypher_limbo_error(
-                STATUS_DATA_EXCEPTION,
-                format!("unknown temporal kind `{other}`"),
-            ));
-        }
-    };
+    let value = build_temporal_from_map(kind.as_str(), &map)?;
     Ok(Value::build_text(render_temporal(&value)))
 }
 
 pub(super) fn temporal_truncate(args: &[Value]) -> Result<Value> {
-    let (Some(Value::Text(unit)), Some(Value::Text(raw))) = (args.first(), args.get(1)) else {
-        return Ok(Value::Null);
+    // Accepts either (unit, value) or (kind, unit, value [, overrides_json]).
+    let (kind_override, unit, raw, overrides_raw) = match args {
+        [Value::Text(u), Value::Text(v)] => (None, u.as_str(), v.as_str(), None),
+        [Value::Text(k), Value::Text(u), Value::Text(v)] => {
+            (Some(k.as_str()), u.as_str(), v.as_str(), None)
+        }
+        [Value::Text(k), Value::Text(u), Value::Text(v), Value::Text(ov)] => {
+            (Some(k.as_str()), u.as_str(), v.as_str(), Some(ov.as_str()))
+        }
+        _ => return Ok(Value::Null),
     };
-    let temporal = parse_temporal(raw.as_str())?;
-    let truncated = truncate_temporal(temporal, unit.as_str())?;
+    let temporal = parse_temporal(raw)?;
+    let mut truncated = truncate_temporal(temporal, unit)?;
+    if let Some(ov_json) = overrides_raw {
+        let mut map: serde_json::Map<String, JsonValue> = serde_json::from_str(ov_json)
+            .map_err(|_| cypher_limbo_error(STATUS_DATA_EXCEPTION, "invalid truncate overrides"))?;
+        let base_str = render_temporal(&truncated);
+        let key = match &truncated {
+            Temporal::Date(_) => "date",
+            Temporal::LocalTime(_) | Temporal::OffsetTime { .. } => "time",
+            Temporal::LocalDateTime(_) | Temporal::ZonedDateTime { .. } => "datetime",
+        };
+        map.entry(key.to_owned())
+            .or_insert_with(|| JsonValue::String(base_str));
+        let target_kind = kind_override.unwrap_or(match &truncated {
+            Temporal::Date(_) => "date",
+            Temporal::LocalTime(_) => "localtime",
+            Temporal::OffsetTime { .. } => "time",
+            Temporal::LocalDateTime(_) => "localdatetime",
+            Temporal::ZonedDateTime { .. } => "datetime",
+        });
+        truncated = build_temporal_from_map(target_kind, &map)?;
+    } else if let Some(target_kind) = kind_override {
+        truncated = coerce_temporal_kind(target_kind, truncated)?;
+    }
     Ok(Value::build_text(render_temporal(&truncated)))
 }
 
@@ -401,8 +416,17 @@ pub(super) fn temporal_get(args: &[Value]) -> Result<Value> {
     };
     match field_lc.as_str() {
         "year" => Ok(date.map_or(Value::Null, |d| Value::from_i64(i64::from(d.year())))),
+        "weekyear" => Ok(date.map_or(Value::Null, |d| {
+            Value::from_i64(i64::from(d.iso_week().year()))
+        })),
         "quarter" => Ok(date.map_or(Value::Null, |d| {
             Value::from_i64(i64::from((d.month() - 1) / 3 + 1))
+        })),
+        "dayofquarter" => Ok(date.map_or(Value::Null, |d| {
+            let q_start_month = (d.month() - 1) / 3 * 3 + 1;
+            let q_start = NaiveDate::from_ymd_opt(d.year(), q_start_month, 1)
+                .expect("quarter start date is valid");
+            Value::from_i64(i64::from(d.ordinal() - q_start.ordinal() + 1))
         })),
         "month" => Ok(date.map_or(Value::Null, |d| Value::from_i64(i64::from(d.month())))),
         "week" => Ok(date.map_or(Value::Null, |d| {
@@ -616,6 +640,7 @@ fn truncate_temporal(temporal: Temporal, unit: &str) -> Result<Temporal> {
             "century" => NaiveDate::from_ymd_opt((d.year() / 100) * 100, 1, 1),
             "decade" => NaiveDate::from_ymd_opt((d.year() / 10) * 10, 1, 1),
             "year" => NaiveDate::from_ymd_opt(d.year(), 1, 1),
+            "weekyear" => NaiveDate::from_isoywd_opt(d.iso_week().year(), 1, chrono::Weekday::Mon),
             "quarter" => NaiveDate::from_ymd_opt(d.year(), ((d.month() - 1) / 3) * 3 + 1, 1),
             "month" => NaiveDate::from_ymd_opt(d.year(), d.month(), 1),
             "week" => d.checked_sub_signed(chrono::Duration::days(i64::from(
@@ -633,9 +658,8 @@ fn truncate_temporal(temporal: Temporal, unit: &str) -> Result<Temporal> {
     };
     let trunc_time = |t: NaiveTime| -> Result<NaiveTime> {
         match unit_lc.as_str() {
-            "millennium" | "century" | "decade" | "year" | "quarter" | "month" | "week" | "day" => {
-                Some(zero_time)
-            }
+            "millennium" | "century" | "decade" | "year" | "weekyear" | "quarter" | "month"
+            | "week" | "day" => Some(zero_time),
             "hour" => NaiveTime::from_hms_opt(t.hour(), 0, 0),
             "minute" => NaiveTime::from_hms_opt(t.hour(), t.minute(), 0),
             "second" => NaiveTime::from_hms_opt(t.hour(), t.minute(), t.second()),
@@ -784,6 +808,52 @@ fn parse_date(text: &str) -> Result<NaiveDate> {
     }
     if let Ok(date) = NaiveDate::parse_from_str(text, "%Y%m%d") {
         return Ok(date);
+    }
+    // ISO week dates: YYYY-Www-D or YYYY-Www (or compact YYYYWwwD / YYYYWww)
+    if let Some((y_part, w_part)) = text.split_once("-W").or_else(|| text.split_once('W')) {
+        if let Ok(year) = y_part.parse::<i32>() {
+            let (week_str, dow_opt) = match w_part.split_once('-') {
+                Some((w, d)) => (w, Some(d)),
+                None if w_part.len() == 3 => (&w_part[..2], Some(&w_part[2..])),
+                None => (w_part, None),
+            };
+            if let Ok(week) = week_str.parse::<u32>() {
+                let dow = match dow_opt {
+                    Some(d) => d.parse::<u32>().ok().and_then(weekday_from_monday_one),
+                    None => Some(chrono::Weekday::Mon),
+                };
+                if let Some(wd) = dow {
+                    if let Some(date) = NaiveDate::from_isoywd_opt(year, week, wd) {
+                        return Ok(date);
+                    }
+                }
+            }
+        }
+    }
+    // Ordinal dates: YYYY-DDD
+    if let Some((y_part, ddd)) = text.split_once('-') {
+        if ddd.len() == 3 {
+            if let (Ok(year), Ok(ord)) = (y_part.parse::<i32>(), ddd.parse::<u32>()) {
+                if let Some(date) = NaiveDate::from_yo_opt(year, ord) {
+                    return Ok(date);
+                }
+            }
+        } else if !ddd.contains('-') {
+            // Year-month: YYYY-MM
+            if let (Ok(year), Ok(month)) = (y_part.parse::<i32>(), ddd.parse::<u32>()) {
+                if let Some(date) = NaiveDate::from_ymd_opt(year, month, 1) {
+                    return Ok(date);
+                }
+            }
+        }
+    }
+    // Year-only: YYYY
+    if text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(year) = text.parse::<i32>() {
+            if let Some(date) = NaiveDate::from_ymd_opt(year, 1, 1) {
+                return Ok(date);
+            }
+        }
     }
     Err(cypher_limbo_error(
         STATUS_DATA_EXCEPTION,
@@ -961,16 +1031,19 @@ fn render_temporal(temporal: &Temporal) -> String {
                 render_offset(*offset_secs)
             );
             match zone_name {
-                Some(name) => format!("{base}[{name}]"),
-                None => base,
+                Some(name) if name != "UTC" => format!("{base}[{name}]"),
+                _ => base,
             }
         }
     }
 }
 
 fn render_time(time: NaiveTime) -> String {
-    let base = time.format("%H:%M:%S").to_string();
     let nanos = time.nanosecond();
+    if time.second() == 0 && nanos == 0 {
+        return time.format("%H:%M").to_string();
+    }
+    let base = time.format("%H:%M:%S").to_string();
     if nanos == 0 {
         base
     } else {
@@ -1072,4 +1145,433 @@ fn arg_i64(value: Option<&Value>) -> Option<i64> {
 
 fn map_i64(map: &serde_json::Map<String, JsonValue>, key: &str) -> i64 {
     map.get(key).and_then(JsonValue::as_i64).unwrap_or(0)
+}
+
+fn opt_map_i64(map: &serde_json::Map<String, JsonValue>, key: &str) -> Option<i64> {
+    map.get(key).and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_f64().map(|f| f as i64))
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    })
+}
+
+fn weekday_from_monday_one(day: u32) -> Option<chrono::Weekday> {
+    match day {
+        1 => Some(chrono::Weekday::Mon),
+        2 => Some(chrono::Weekday::Tue),
+        3 => Some(chrono::Weekday::Wed),
+        4 => Some(chrono::Weekday::Thu),
+        5 => Some(chrono::Weekday::Fri),
+        6 => Some(chrono::Weekday::Sat),
+        7 => Some(chrono::Weekday::Sun),
+        _ => None,
+    }
+}
+
+fn build_temporal_from_map(
+    kind: &str,
+    map: &serde_json::Map<String, JsonValue>,
+) -> Result<Temporal> {
+    let kind_lc = kind.to_ascii_lowercase();
+    let base_dt = map
+        .get("datetime")
+        .and_then(JsonValue::as_str)
+        .map(parse_temporal)
+        .transpose()?;
+    let base_d = map
+        .get("date")
+        .and_then(JsonValue::as_str)
+        .map(parse_temporal)
+        .transpose()?;
+    let base_t = map
+        .get("time")
+        .and_then(JsonValue::as_str)
+        .map(parse_temporal)
+        .transpose()?;
+
+    let tz_str = map.get("timezone").and_then(JsonValue::as_str);
+
+    // Epoch construction for datetime({epochSeconds, nanosecond}) / datetime({epochMillis})
+    if kind_lc == "datetime" {
+        if let Some(secs) = opt_map_i64(map, "epochSeconds") {
+            let nanos = opt_map_i64(map, "nanosecond").unwrap_or(0) as u32;
+            let utc = chrono::DateTime::from_timestamp(secs, nanos).ok_or_else(|| {
+                cypher_limbo_error(STATUS_DATA_EXCEPTION, "invalid epochSeconds timestamp")
+            })?;
+            let (offset_secs, zone_name) = match tz_str {
+                Some(spec) => resolve_zone_at_utc(spec, secs)?,
+                None => (0, None),
+            };
+            let fixed = FixedOffset::east_opt(offset_secs)
+                .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
+            return Ok(Temporal::ZonedDateTime {
+                local: utc.with_timezone(&fixed).naive_local(),
+                offset_secs,
+                zone_name,
+            });
+        }
+        if let Some(millis) = opt_map_i64(map, "epochMillis") {
+            let secs = millis.div_euclid(1_000);
+            let nanos = (millis.rem_euclid(1_000) * 1_000_000) as u32;
+            let utc = chrono::DateTime::from_timestamp(secs, nanos).ok_or_else(|| {
+                cypher_limbo_error(STATUS_DATA_EXCEPTION, "invalid epochMillis timestamp")
+            })?;
+            let (offset_secs, zone_name) = match tz_str {
+                Some(spec) => resolve_zone_at_utc(spec, secs)?,
+                None => (0, None),
+            };
+            let fixed = FixedOffset::east_opt(offset_secs)
+                .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
+            return Ok(Temporal::ZonedDateTime {
+                local: utc.with_timezone(&fixed).naive_local(),
+                offset_secs,
+                zone_name,
+            });
+        }
+    }
+
+    let extract_date = |t: &Temporal| -> Option<NaiveDate> {
+        match t {
+            Temporal::Date(d) => Some(*d),
+            Temporal::LocalDateTime(dt) | Temporal::ZonedDateTime { local: dt, .. } => {
+                Some(dt.date())
+            }
+            _ => None,
+        }
+    };
+    let extract_time = |t: &Temporal| -> Option<NaiveTime> {
+        match t {
+            Temporal::LocalTime(tm) | Temporal::OffsetTime { time: tm, .. } => Some(*tm),
+            Temporal::LocalDateTime(dt) | Temporal::ZonedDateTime { local: dt, .. } => {
+                Some(dt.time())
+            }
+            _ => None,
+        }
+    };
+    let extract_zone = |t: &Temporal| -> Option<(i32, Option<String>)> {
+        match t {
+            Temporal::OffsetTime { offset_secs, .. } => Some((*offset_secs, None)),
+            Temporal::ZonedDateTime {
+                offset_secs,
+                zone_name,
+                ..
+            } => Some((*offset_secs, zone_name.clone())),
+            _ => None,
+        }
+    };
+
+    let inherited_date = base_d
+        .as_ref()
+        .and_then(extract_date)
+        .or_else(|| base_dt.as_ref().and_then(extract_date));
+    let inherited_time = base_t
+        .as_ref()
+        .and_then(extract_time)
+        .or_else(|| base_dt.as_ref().and_then(extract_time));
+    let inherited_zone = base_t
+        .as_ref()
+        .and_then(extract_zone)
+        .or_else(|| base_dt.as_ref().and_then(extract_zone));
+
+    let date_opt = build_date_from_map(map, inherited_date)?;
+    let time = build_time_from_map(map, inherited_time)?;
+    let default_date = date_opt.unwrap_or_else(|| NaiveDate::from_ymd_opt(2000, 1, 1).unwrap());
+
+    match kind_lc.as_str() {
+        "date" => {
+            let d = date_opt.ok_or_else(|| {
+                cypher_limbo_error(
+                    STATUS_DATA_EXCEPTION,
+                    "date() map requires year or base date",
+                )
+            })?;
+            Ok(Temporal::Date(d))
+        }
+        "localtime" => Ok(Temporal::LocalTime(time)),
+        "time" => {
+            let offset_secs = match tz_str {
+                Some(spec) => {
+                    resolve_offset_or_zero(Some(spec), NaiveDateTime::new(default_date, time))?
+                }
+                None => inherited_zone.map_or(0, |(off, _)| off),
+            };
+            Ok(Temporal::OffsetTime { time, offset_secs })
+        }
+        "localdatetime" => {
+            let d = date_opt.ok_or_else(|| {
+                cypher_limbo_error(
+                    STATUS_DATA_EXCEPTION,
+                    "localdatetime() map requires year or base date",
+                )
+            })?;
+            Ok(Temporal::LocalDateTime(NaiveDateTime::new(d, time)))
+        }
+        "datetime" => {
+            let d = date_opt.ok_or_else(|| {
+                cypher_limbo_error(
+                    STATUS_DATA_EXCEPTION,
+                    "datetime() map requires year or base date",
+                )
+            })?;
+            let local = NaiveDateTime::new(d, time);
+            let (offset_secs, zone_name) = match tz_str {
+                Some(spec) => resolve_zone(Some(spec), local)?,
+                None => inherited_zone.unwrap_or((0, None)),
+            };
+            Ok(Temporal::ZonedDateTime {
+                local,
+                offset_secs,
+                zone_name,
+            })
+        }
+        other => Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            format!("unknown temporal kind `{other}`"),
+        )),
+    }
+}
+
+fn build_date_from_map(
+    map: &serde_json::Map<String, JsonValue>,
+    inherited: Option<NaiveDate>,
+) -> Result<Option<NaiveDate>> {
+    let year_opt = opt_map_i64(map, "year");
+    if year_opt.is_none() && inherited.is_none() {
+        return Ok(None);
+    }
+
+    if let Some(week) = opt_map_i64(map, "week") {
+        let week_year =
+            year_opt.unwrap_or_else(|| i64::from(inherited.unwrap().iso_week().year())) as i32;
+        let default_dow = inherited.map_or(1u32, |d| d.weekday().number_from_monday());
+        let dow_num = opt_map_i64(map, "dayOfWeek").map_or(default_dow, |v| v as u32);
+        let wd = weekday_from_monday_one(dow_num).ok_or_else(|| {
+            cypher_limbo_error(
+                STATUS_DATA_EXCEPTION,
+                format!("invalid dayOfWeek {dow_num}"),
+            )
+        })?;
+        let d = NaiveDate::from_isoywd_opt(week_year, week as u32, wd).ok_or_else(|| {
+            cypher_limbo_error(
+                STATUS_DATA_EXCEPTION,
+                format!("invalid week date {week_year}-W{week}-{dow_num}"),
+            )
+        })?;
+        return Ok(Some(d));
+    }
+
+    let year = year_opt.unwrap_or_else(|| i64::from(inherited.unwrap().year())) as i32;
+
+    if let Some(ordinal) = opt_map_i64(map, "ordinalDay") {
+        let d = NaiveDate::from_yo_opt(year, ordinal as u32).ok_or_else(|| {
+            cypher_limbo_error(
+                STATUS_DATA_EXCEPTION,
+                format!("invalid ordinal date {year}-{ordinal}"),
+            )
+        })?;
+        return Ok(Some(d));
+    }
+
+    if let Some(quarter) = opt_map_i64(map, "quarter") {
+        if !(1..=4).contains(&quarter) {
+            return Err(cypher_limbo_error(
+                STATUS_DATA_EXCEPTION,
+                format!("invalid quarter {quarter}"),
+            ));
+        }
+        let start_month = ((quarter - 1) * 3 + 1) as u32;
+        let q_start = NaiveDate::from_ymd_opt(year, start_month, 1).ok_or_else(|| {
+            cypher_limbo_error(STATUS_DATA_EXCEPTION, "invalid quarter start date")
+        })?;
+        let default_doq = inherited.map_or(1i64, |d| {
+            let qs_m = (d.month() - 1) / 3 * 3 + 1;
+            let qs = NaiveDate::from_ymd_opt(d.year(), qs_m, 1).expect("valid");
+            i64::from(d.ordinal() - qs.ordinal() + 1)
+        });
+        let doq = opt_map_i64(map, "dayOfQuarter").unwrap_or(default_doq);
+        let d = q_start
+            .checked_add_signed(chrono::Duration::days(doq - 1))
+            .ok_or_else(|| {
+                cypher_limbo_error(STATUS_DATA_EXCEPTION, "dayOfQuarter out of range")
+            })?;
+        return Ok(Some(d));
+    }
+
+    let month = opt_map_i64(map, "month")
+        .map(|v| v as u32)
+        .or_else(|| inherited.map(|d| d.month()))
+        .unwrap_or(1);
+    let day = opt_map_i64(map, "day")
+        .map(|v| v as u32)
+        .or_else(|| inherited.map(|d| d.day()))
+        .unwrap_or(1);
+    let d = NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| {
+        cypher_limbo_error(STATUS_DATA_EXCEPTION, "invalid calendar date components")
+    })?;
+    Ok(Some(d))
+}
+
+fn build_time_from_map(
+    map: &serde_json::Map<String, JsonValue>,
+    inherited: Option<NaiveTime>,
+) -> Result<NaiveTime> {
+    let hour = opt_map_i64(map, "hour")
+        .map(|v| v as u32)
+        .or_else(|| inherited.map(|t| t.hour()))
+        .unwrap_or(0);
+    let minute = opt_map_i64(map, "minute")
+        .map(|v| v as u32)
+        .or_else(|| inherited.map(|t| t.minute()))
+        .unwrap_or(0);
+    let second = opt_map_i64(map, "second")
+        .map(|v| v as u32)
+        .or_else(|| inherited.map(|t| t.second()))
+        .unwrap_or(0);
+    let has_subsec = ["millisecond", "microsecond", "nanosecond"]
+        .iter()
+        .any(|k| map.contains_key(*k));
+    let nano = if has_subsec {
+        let base_ns = inherited.map_or(0u64, |t| u64::from(t.nanosecond()));
+        let ms = opt_map_i64(map, "millisecond").map_or_else(
+            || {
+                if map.contains_key("microsecond") || map.contains_key("nanosecond") {
+                    base_ns / 1_000_000
+                } else {
+                    0
+                }
+            },
+            |v| v as u64,
+        );
+        let us = opt_map_i64(map, "microsecond").map_or(0, |v| v as u64);
+        let ns = opt_map_i64(map, "nanosecond").map_or(0, |v| v as u64);
+        (ms * 1_000_000 + us * 1_000 + ns) as u32
+    } else {
+        inherited.map_or(0, |t| t.nanosecond())
+    };
+    NaiveTime::from_hms_nano_opt(hour, minute, second, nano)
+        .ok_or_else(|| cypher_limbo_error(STATUS_DATA_EXCEPTION, "invalid time components"))
+}
+
+fn coerce_temporal_kind(kind: &str, temporal: Temporal) -> Result<Temporal> {
+    let zero_time = NaiveTime::from_hms_opt(0, 0, 0).expect("midnight");
+    match (kind.to_ascii_lowercase().as_str(), temporal) {
+        ("date", Temporal::Date(d)) => Ok(Temporal::Date(d)),
+        ("date", Temporal::LocalDateTime(dt) | Temporal::ZonedDateTime { local: dt, .. }) => {
+            Ok(Temporal::Date(dt.date()))
+        }
+        ("localtime", Temporal::LocalTime(t))
+        | ("localtime", Temporal::OffsetTime { time: t, .. }) => Ok(Temporal::LocalTime(t)),
+        ("localtime", Temporal::LocalDateTime(dt) | Temporal::ZonedDateTime { local: dt, .. }) => {
+            Ok(Temporal::LocalTime(dt.time()))
+        }
+        ("time", Temporal::OffsetTime { time, offset_secs }) => {
+            Ok(Temporal::OffsetTime { time, offset_secs })
+        }
+        ("time", Temporal::LocalTime(time)) => Ok(Temporal::OffsetTime {
+            time,
+            offset_secs: 0,
+        }),
+        (
+            "time",
+            Temporal::ZonedDateTime {
+                local, offset_secs, ..
+            },
+        ) => Ok(Temporal::OffsetTime {
+            time: local.time(),
+            offset_secs,
+        }),
+        ("time", Temporal::LocalDateTime(local)) => Ok(Temporal::OffsetTime {
+            time: local.time(),
+            offset_secs: 0,
+        }),
+        ("localdatetime", Temporal::LocalDateTime(dt))
+        | ("localdatetime", Temporal::ZonedDateTime { local: dt, .. }) => {
+            Ok(Temporal::LocalDateTime(dt))
+        }
+        ("localdatetime", Temporal::Date(d)) => {
+            Ok(Temporal::LocalDateTime(NaiveDateTime::new(d, zero_time)))
+        }
+        (
+            "datetime",
+            Temporal::ZonedDateTime {
+                local,
+                offset_secs,
+                zone_name,
+            },
+        ) => Ok(Temporal::ZonedDateTime {
+            local,
+            offset_secs,
+            zone_name,
+        }),
+        ("datetime", Temporal::LocalDateTime(local)) => Ok(Temporal::ZonedDateTime {
+            local,
+            offset_secs: 0,
+            zone_name: None,
+        }),
+        ("datetime", Temporal::Date(d)) => Ok(Temporal::ZonedDateTime {
+            local: NaiveDateTime::new(d, zero_time),
+            offset_secs: 0,
+            zone_name: None,
+        }),
+        (_, other) => Ok(other),
+    }
+}
+
+fn compute_duration_between(start: &Temporal, end: &Temporal, mode: &str) -> Result<Dur> {
+    let mode_lc = mode.to_ascii_lowercase();
+    if mode_lc == "seconds" || mode_lc == "inseconds" {
+        let (sa, na) = temporal_epoch_secs_nanos(start)?;
+        let (sb, nb) = temporal_epoch_secs_nanos(end)?;
+        return Ok(Dur::normalize(0, 0, sb - sa, nb - na));
+    }
+    if mode_lc == "days" || mode_lc == "indays" {
+        if let (Some(da), Some(db)) = (extract_temporal_date(start), extract_temporal_date(end)) {
+            return Ok(Dur::normalize(0, (db - da).num_days(), 0, 0));
+        }
+        let (sa, _) = temporal_epoch_secs_nanos(start)?;
+        let (sb, _) = temporal_epoch_secs_nanos(end)?;
+        return Ok(Dur::normalize(0, (sb - sa) / 86_400, 0, 0));
+    }
+    if mode_lc == "months" || mode_lc == "inmonths" {
+        if let (Some(da), Some(db)) = (extract_temporal_date(start), extract_temporal_date(end)) {
+            let mut months = i64::from(db.year() - da.year()) * 12
+                + i64::from(db.month() as i32 - da.month() as i32);
+            if months > 0 && db.day() < da.day() {
+                months -= 1;
+            } else if months < 0 && db.day() > da.day() {
+                months += 1;
+            }
+            return Ok(Dur::normalize(months, 0, 0, 0));
+        }
+        return Ok(Dur::default());
+    }
+    // Default `between` mode: calendar months + remaining days + time diff.
+    if let (Temporal::Date(a), Temporal::Date(b)) = (start, end) {
+        let mut months =
+            i64::from(b.year() - a.year()) * 12 + i64::from(b.month() as i32 - a.month() as i32);
+        let shifted = add_months_days(*a, months, 0)?;
+        let mut days = (*b - shifted).num_days();
+        if months > 0 && days < 0 {
+            months -= 1;
+            days = (*b - add_months_days(*a, months, 0)?).num_days();
+        } else if months < 0 && days > 0 {
+            months += 1;
+            days = (*b - add_months_days(*a, months, 0)?).num_days();
+        }
+        return Ok(Dur::normalize(months, days, 0, 0));
+    }
+    let (sa, na) = temporal_epoch_secs_nanos(start)?;
+    let (sb, nb) = temporal_epoch_secs_nanos(end)?;
+    let total_secs = sb - sa;
+    let days = total_secs / 86_400;
+    let rem_secs = total_secs % 86_400;
+    Ok(Dur::normalize(0, days, rem_secs, nb - na))
+}
+
+fn extract_temporal_date(t: &Temporal) -> Option<NaiveDate> {
+    match t {
+        Temporal::Date(d) => Some(*d),
+        Temporal::LocalDateTime(dt) | Temporal::ZonedDateTime { local: dt, .. } => Some(dt.date()),
+        _ => None,
+    }
 }

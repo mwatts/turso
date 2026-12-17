@@ -288,19 +288,65 @@ impl<'a> StageBuilder<'a> {
     }
 
     fn lower_path(&mut self, path: &PathPattern, optional: bool) -> Result<()> {
+        if let Some(pvar) = &path.variable {
+            if self.scope.vars.contains_key(&pvar.value) {
+                return Err(Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    format!(
+                        "VariableTypeConflict: variable `{}` already bound before path assignment",
+                        pvar.value
+                    ),
+                ));
+            }
+        }
         let mut prev_node = self.bind_node(&path.start, optional)?;
+        let mut path_nodes: Vec<Box<ast::Expr>> = vec![qual(&prev_node.alias, &prev_node.id_col)];
+        let mut path_rels: Vec<Box<ast::Expr>> = Vec::new();
+        let mut vlp_hops: Option<Box<ast::Expr>> = None;
+        let mut vlp_rels_json: Option<Box<ast::Expr>> = None;
+
         for (rel, next_node_pat) in &path.steps {
             if let Some(range) = &rel.range {
-                prev_node = self.lower_var_length_step(
+                let (next_node, hops_e, rels_e) = self.lower_var_length_step(
                     &prev_node,
                     rel,
                     range.value,
                     next_node_pat,
                     optional,
                 )?;
+                path_nodes.push(qual(&next_node.alias, &next_node.id_col));
+                vlp_hops = Some(hops_e);
+                vlp_rels_json = Some(rels_e);
+                prev_node = next_node;
             } else {
-                prev_node = self.lower_fixed_step(&prev_node, rel, next_node_pat, optional)?;
+                let (next_node, edge_id_e) =
+                    self.lower_fixed_step(&prev_node, rel, next_node_pat, optional)?;
+                path_nodes.push(qual(&next_node.alias, &next_node.id_col));
+                path_rels.push(edge_id_e);
+                prev_node = next_node;
             }
+        }
+        if let Some(pvar) = &path.variable {
+            if self.scope.vars.contains_key(&pvar.value) {
+                return Err(Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    format!(
+                        "VariableTypeConflict: path variable `{}` conflicts with pattern element",
+                        pvar.value
+                    ),
+                ));
+            }
+            let hops_expr = vlp_hops.unwrap_or_else(|| lit_int(path_rels.len() as i64));
+            let rels_expr = vlp_rels_json.unwrap_or_else(|| fn_call("json_array", path_rels));
+            let nodes_expr = fn_call("json_array", path_nodes);
+            self.scope.vars.insert(
+                pvar.value.clone(),
+                VarBinding::Path {
+                    nodes_expr,
+                    rels_expr,
+                    hops_expr,
+                },
+            );
         }
         Ok(())
     }
@@ -529,10 +575,13 @@ impl<'a> StageBuilder<'a> {
                         graph_id: self.graph.id.get() as i64,
                     },
                     _ => {
-                        return Err(Error::catalog(format!(
-                            "variable `{}` is not bound to a node",
-                            var.value
-                        )));
+                        return Err(Error::cypher(
+                            crate::error::STATUS_SYNTAX_ERROR,
+                            format!(
+                                "VariableTypeConflict: variable `{}` is not bound to a node",
+                                var.value
+                            ),
+                        ));
                     }
                 };
                 self.add_node_filters(&bound, pat, optional)?;
@@ -665,7 +714,23 @@ impl<'a> StageBuilder<'a> {
         rel: &RelationshipPattern,
         next_pat: &NodePattern,
         optional: bool,
-    ) -> Result<BoundNode> {
+    ) -> Result<(BoundNode, Box<ast::Expr>)> {
+        if let Some(var) = &rel.variable {
+            if let Some(existing) = self.scope.vars.get(&var.value) {
+                if !matches!(
+                    existing,
+                    VarBinding::OwnedEdge { .. } | VarBinding::AdoptedEdge { .. }
+                ) {
+                    return Err(Error::cypher(
+                        crate::error::STATUS_SYNTAX_ERROR,
+                        format!(
+                            "VariableTypeConflict: variable `{}` is already bound to a non-relationship",
+                            var.value
+                        ),
+                    ));
+                }
+            }
+        }
         let edge_alias = self.fresh_alias("e");
         let graph_id = self.graph.id.get() as i64;
 
@@ -760,6 +825,7 @@ impl<'a> StageBuilder<'a> {
             and_all(edge_conds),
         );
 
+        let edge_id_expr = qual(&edge_alias, &id_col);
         if let Some(var) = &rel.variable {
             if self.graph.owned {
                 self.scope.vars.insert(
@@ -807,7 +873,7 @@ impl<'a> StageBuilder<'a> {
             }
         };
         self.push_filter(endpoint_cond, optional);
-        Ok(next_node)
+        Ok((next_node, edge_id_expr))
     }
 
     /// Lowers a variable-length pattern `[*min..max]` directly into a
@@ -821,7 +887,20 @@ impl<'a> StageBuilder<'a> {
         range: turso_graph_cypher::RelationshipRange,
         next_pat: &NodePattern,
         optional: bool,
-    ) -> Result<BoundNode> {
+    ) -> Result<(BoundNode, Box<ast::Expr>, Box<ast::Expr>)> {
+        if let Some(var) = &rel.variable {
+            if let Some(existing) = self.scope.vars.get(&var.value) {
+                if !matches!(existing, VarBinding::Scalar { .. }) {
+                    return Err(Error::cypher(
+                        crate::error::STATUS_SYNTAX_ERROR,
+                        format!(
+                            "VariableTypeConflict: variable `{}` cannot be reused as a relationship list",
+                            var.value
+                        ),
+                    ));
+                }
+            }
+        }
         let min_hops = range.min.unwrap_or(1);
         let max_hops = range.max.unwrap_or(16);
         let graph_id = self.graph.id.get() as i64;
@@ -1038,6 +1117,34 @@ impl<'a> StageBuilder<'a> {
         ]);
         self.push_table(table_ref(&cte_name, Some(&vlp_alias)), optional, join_cond);
 
+        let rels_json_expr = bin(
+            bin(
+                lit_text("["),
+                ast::Operator::Concat,
+                fn_call("trim", vec![qual(&vlp_alias, "visited"), lit_text(",")]),
+            ),
+            ast::Operator::Concat,
+            lit_text("]"),
+        );
+        if let Some(var) = &rel.variable {
+            if let Some(VarBinding::Scalar { expr: bound_list }) =
+                self.scope.vars.get(&var.value).cloned()
+            {
+                // Variable already bound to a relationship list (e.g. WITH [r1, r2] AS rs MATCH ()-[rs*]->()).
+                self.push_filter(
+                    bin(rels_json_expr.clone(), ast::Operator::Equals, bound_list),
+                    optional,
+                );
+            } else {
+                self.scope.vars.insert(
+                    var.value.clone(),
+                    VarBinding::Scalar {
+                        expr: rels_json_expr.clone(),
+                    },
+                );
+            }
+        }
+
         let next_node = self.bind_node(next_pat, optional)?;
         self.push_filter(
             bin(
@@ -1047,7 +1154,7 @@ impl<'a> StageBuilder<'a> {
             ),
             optional,
         );
-        Ok(next_node)
+        Ok((next_node, qual(&vlp_alias, "hops"), rels_json_expr))
     }
 
     fn lower_unwind(&mut self, expr: &Expression, alias: &str) -> Result<()> {
@@ -1068,8 +1175,29 @@ impl<'a> StageBuilder<'a> {
     }
 
     fn lower_call_subquery(&mut self, sub_query: &Query) -> Result<()> {
-        // Compile CALL { ... } as a correlated LATERAL subquery (new on main!).
-        let compiled = lower_query(self.graph, sub_query, self.scope.options)?;
+        // Compile CALL { ... } as a correlated LATERAL subquery seeded with the
+        // outer scope bindings so `CALL { WITH g MATCH ... }` keeps entity types.
+        let mut sub_ctes = Vec::new();
+        let mut sub_recursive = false;
+        let (sub_select, _) = lower_branch_with_vars(
+            self.graph,
+            &sub_query.clauses,
+            self.scope.options,
+            &mut sub_ctes,
+            &mut sub_recursive,
+            &mut self.scope.alias_seq,
+            &mut self.scope.params,
+            &mut self.scope.param_order,
+            Some(self.scope.vars.clone()),
+        )?;
+        let sub_with = (!sub_ctes.is_empty()).then_some(ast::With {
+            recursive: sub_recursive,
+            ctes: sub_ctes,
+        });
+        let sub_select = ast::Select {
+            with: sub_with,
+            ..sub_select
+        };
         let sub_alias = self.fresh_alias("call");
         if let Some(Clause::Return(ret)) = sub_query.clauses.last().map(|c| &c.value) {
             for (idx, item) in ret.items.iter().enumerate() {
@@ -1084,7 +1212,7 @@ impl<'a> StageBuilder<'a> {
                 }
             }
         }
-        self.push_table(lateral_subquery(compiled.select, &sub_alias), false, None);
+        self.push_table(lateral_subquery(sub_select, &sub_alias), false, None);
         Ok(())
     }
 
@@ -1150,6 +1278,27 @@ impl<'a> StageBuilder<'a> {
             }
         }
 
+        // If WITH has a WHERE predicate referencing a pre-WITH variable that is
+        // not among the exported items (e.g. `WITH c WHERE r IS NULL`), carry
+        // that variable into the CTE strictly for evaluating the WHERE clause.
+        let mut pred_carry: Vec<(String, String)> = Vec::new();
+        if let Some(pred) = &with_proj.predicate {
+            let mut referenced = Vec::new();
+            collect_expr_vars(&pred.value, &mut referenced);
+            for var_name in referenced {
+                let already_exported = exported.iter().any(|(n, _)| n == &var_name);
+                if !already_exported && self.scope.vars.contains_key(&var_name) {
+                    let hidden_col = format!("_wpred_{var_name}");
+                    let lowered =
+                        lower_expr(&Expression::Variable(var_name.clone()), &mut self.scope)?;
+                    non_agg_exprs.push(lowered.clone());
+                    columns.push(result_col(lowered, Some(&hidden_col)));
+                    col_names.push(hidden_col.clone());
+                    pred_carry.push((var_name, hidden_col));
+                }
+            }
+        }
+
         let cte_select =
             self.build_projection_select(with_proj, columns, has_agg, non_agg_exprs, &alias_map)?;
         let cte_name = self.fresh_alias("w");
@@ -1192,7 +1341,18 @@ impl<'a> StageBuilder<'a> {
         }
         self.base = Some(table_ref(&cte_name, Some(&next_alias)));
         if let Some(pred) = &with_proj.predicate {
+            for (var_name, hidden_col) in &pred_carry {
+                self.scope.vars.insert(
+                    var_name.clone(),
+                    VarBinding::Scalar {
+                        expr: qual(&next_alias, hidden_col),
+                    },
+                );
+            }
             let cond = lower_expr(&pred.value, &mut self.scope)?;
+            for (var_name, _) in &pred_carry {
+                self.scope.vars.remove(var_name);
+            }
             self.predicates.push(cond);
         }
         Ok(())
@@ -1456,6 +1616,34 @@ fn lower_branch(
     shared_params: &mut HashMap<String, u32>,
     shared_param_order: &mut Vec<String>,
 ) -> Result<(ast::Select, Vec<turso_graph_ir::ValueType>)> {
+    lower_branch_with_vars(
+        graph,
+        clauses,
+        options,
+        ctes,
+        recursive,
+        alias_seq,
+        shared_params,
+        shared_param_order,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads shared CTE/alias/param state and optional outer scope for CALL {}"
+)]
+fn lower_branch_with_vars(
+    graph: &RegisteredGraph,
+    clauses: &[Spanned<Clause>],
+    options: LowerOptions,
+    ctes: &mut Vec<ast::CommonTableExpr>,
+    recursive: &mut bool,
+    alias_seq: &mut usize,
+    shared_params: &mut HashMap<String, u32>,
+    shared_param_order: &mut Vec<String>,
+    initial_vars: Option<HashMap<String, VarBinding>>,
+) -> Result<(ast::Select, Vec<turso_graph_ir::ValueType>)> {
     let mut stage = StageBuilder::new(
         graph,
         options,
@@ -1465,14 +1653,53 @@ fn lower_branch(
         std::mem::take(shared_params),
         std::mem::take(shared_param_order),
     );
+    let is_correlated_subquery = initial_vars.is_some();
+    if let Some(vars) = initial_vars {
+        stage.scope.vars = vars;
+    }
 
     let result = (|| -> Result<(ast::Select, Vec<turso_graph_ir::ValueType>)> {
-        for clause in clauses {
+        for (idx, clause) in clauses.iter().enumerate() {
             match &clause.value {
                 Clause::Match(m) => stage.lower_match(m)?,
                 Clause::Unwind(u) => stage.lower_unwind(&u.expression.value, &u.alias.value)?,
                 Clause::CallSubquery(sub) => stage.lower_call_subquery(sub)?,
-                Clause::With(with_proj) => stage.lower_with(with_proj)?,
+                Clause::With(with_proj) => {
+                    // Inside `CALL { WITH x ... }`, a leading importing WITH simply
+                    // narrows the correlated outer bindings without materializing a CTE
+                    // that SQLite cannot correlate inside a subquery FROM.
+                    if idx == 0
+                        && is_correlated_subquery
+                        && stage.base.is_none()
+                        && with_proj.predicate.is_none()
+                        && with_proj.order_by.is_empty()
+                        && with_proj.limit.is_none()
+                        && with_proj.skip.is_none()
+                    {
+                        let mut kept = HashMap::new();
+                        for item in &with_proj.items {
+                            match item {
+                                ProjectionItem::All(_) => {
+                                    kept.clone_from(&stage.scope.vars);
+                                }
+                                ProjectionItem::Expression { expression, alias } => {
+                                    if let Expression::Variable(v) = &expression.value {
+                                        if let Some(binding) = stage.scope.vars.get(v).cloned() {
+                                            let key = alias
+                                                .as_ref()
+                                                .map(|a| a.value.clone())
+                                                .unwrap_or_else(|| v.clone());
+                                            kept.insert(key, binding);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        stage.scope.vars = kept;
+                    } else {
+                        stage.lower_with(with_proj)?;
+                    }
+                }
                 Clause::Return(ret) => return stage.finish_projection(ret),
                 other => {
                     return Err(Error::not_supported(format!(
@@ -1488,6 +1715,60 @@ fn lower_branch(
     *shared_params = stage.scope.params;
     *shared_param_order = stage.scope.param_order;
     result
+}
+
+fn collect_expr_vars(expr: &Expression, out: &mut Vec<String>) {
+    match expr {
+        Expression::Variable(v) => {
+            if !out.contains(v) {
+                out.push(v.clone());
+            }
+        }
+        Expression::Property { entity, .. } => collect_expr_vars(&entity.value, out),
+        Expression::Binary { left, right, .. } => {
+            collect_expr_vars(&left.value, out);
+            collect_expr_vars(&right.value, out);
+        }
+        Expression::Unary { operand, .. }
+        | Expression::HasLabels { operand, .. }
+        | Expression::Cast { operand, .. } => collect_expr_vars(&operand.value, out),
+        Expression::Index { base, index } => {
+            collect_expr_vars(&base.value, out);
+            collect_expr_vars(&index.value, out);
+        }
+        Expression::Function { arguments, .. } => {
+            for a in arguments {
+                collect_expr_vars(&a.value, out);
+            }
+        }
+        Expression::Case {
+            subject,
+            branches,
+            default,
+        } => {
+            if let Some(s) = subject {
+                collect_expr_vars(&s.value, out);
+            }
+            for (c, t) in branches {
+                collect_expr_vars(&c.value, out);
+                collect_expr_vars(&t.value, out);
+            }
+            if let Some(d) = default {
+                collect_expr_vars(&d.value, out);
+            }
+        }
+        Expression::List(items) => {
+            for i in items {
+                collect_expr_vars(&i.value, out);
+            }
+        }
+        Expression::Map(entries) => {
+            for (_, v) in entries {
+                collect_expr_vars(&v.value, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn owned_label_exists(

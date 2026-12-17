@@ -66,12 +66,17 @@ impl<K: Into<String>> FromIterator<(K, Value)> for Parameters {
     }
 }
 
-/// Strips a leading `EXPLAIN`, `EXPLAIN QUERY PLAN`, or `PROFILE` prefix from a
-/// Cypher query string. Returns `(is_explain, inner_query)`.
+/// Strips a leading `EXPLAIN`, `EXPLAIN (options)`, `EXPLAIN QUERY PLAN`, or
+/// `PROFILE` prefix from a Cypher query string. Returns `(is_explain, inner)`.
 pub fn strip_explain_prefix(input: &str) -> (bool, &str) {
     let trimmed = input.trim_start();
     if let Some(rest) = strip_keyword_ci(trimmed, "EXPLAIN") {
-        let rest = rest.trim_start();
+        let mut rest = rest.trim_start();
+        if let Some(after_paren) = rest.strip_prefix('(') {
+            if let Some(close) = after_paren.find(')') {
+                rest = after_paren[close + 1..].trim_start();
+            }
+        }
         if let Some(after_query) = strip_keyword_ci(rest, "QUERY") {
             let after_query = after_query.trim_start();
             if let Some(after_plan) = strip_keyword_ci(after_query, "PLAN") {
