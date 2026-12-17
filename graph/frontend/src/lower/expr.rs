@@ -10,7 +10,8 @@ use turso_graph_cypher::{
 
 use crate::error::{Error, Result};
 use crate::functions::{
-    FUNC_CYPHER_ADD, FUNC_CYPHER_CONCAT, FUNC_CYPHER_DIV, FUNC_CYPHER_EQUALS, FUNC_CYPHER_PROP_GET,
+    FUNC_CYPHER_ADD, FUNC_CYPHER_CAST_LIST, FUNC_CYPHER_CONCAT, FUNC_CYPHER_DIV,
+    FUNC_CYPHER_EQUALS, FUNC_CYPHER_IS_EMPTY, FUNC_CYPHER_JSON_OP, FUNC_CYPHER_PROP_GET,
     FUNC_CYPHER_RANGE, FUNC_CYPHER_REVERSE, FUNC_CYPHER_SUB, FUNC_CYPHER_TO_BOOLEAN,
     FUNC_DATETIME_ADD_DURATION, FUNC_DATETIME_SUB_DURATION, FUNC_DURATION_BETWEEN,
     FUNC_DURATION_MAKE, FUNC_DURATION_PARSE, FUNC_SPLIT, FUNC_TEMPORAL_MAKE, FUNC_TEMPORAL_NOW,
@@ -335,7 +336,12 @@ pub(crate) fn infer_expr_type(
                 | BinaryOperator::In
                 | BinaryOperator::StartsWith
                 | BinaryOperator::EndsWith
-                | BinaryOperator::Contains,
+                | BinaryOperator::Contains
+                | BinaryOperator::JsonExists
+                | BinaryOperator::JsonExistsAny
+                | BinaryOperator::JsonExistsAll
+                | BinaryOperator::JsonContains
+                | BinaryOperator::JsonContainedBy,
             ..
         } => turso_graph_ir::ValueType::Boolean,
         Expression::Variable(v) => match vars.get(v) {
@@ -351,7 +357,9 @@ pub(crate) fn infer_expr_type(
         Expression::Function { name, .. } => {
             let lc = name.value.to_ascii_lowercase();
             match lc.as_str() {
-                "toboolean" | "tobooleanornull" => turso_graph_ir::ValueType::Boolean,
+                "toboolean" | "tobooleanornull" | "isempty" | "exists" => {
+                    turso_graph_ir::ValueType::Boolean
+                }
                 "startnode" | "endnode" => turso_graph_ir::ValueType::Node,
                 _ => turso_graph_ir::ValueType::Any,
             }
@@ -983,16 +991,35 @@ fn lower_binary(
                 else_expr: Some(lit_null()),
             }))
         }
-        BinaryOperator::JsonGet => Ok(bin(
-            lower_expr(left, scope)?,
-            ast::Operator::ArrowRight,
-            lower_expr(right, scope)?,
-        )),
-        BinaryOperator::JsonGetText => Ok(bin(
-            lower_expr(left, scope)?,
-            ast::Operator::ArrowRightShift,
-            lower_expr(right, scope)?,
-        )),
+        BinaryOperator::JsonGet
+        | BinaryOperator::JsonGetText
+        | BinaryOperator::JsonPath
+        | BinaryOperator::JsonPathText
+        | BinaryOperator::JsonExists
+        | BinaryOperator::JsonExistsAny
+        | BinaryOperator::JsonExistsAll
+        | BinaryOperator::JsonContains
+        | BinaryOperator::JsonContainedBy => {
+            let op_str = match op {
+                BinaryOperator::JsonGet => "->",
+                BinaryOperator::JsonGetText => "->>",
+                BinaryOperator::JsonPath => "#>",
+                BinaryOperator::JsonPathText => "#>>",
+                BinaryOperator::JsonExists => "?",
+                BinaryOperator::JsonExistsAny => "?|",
+                BinaryOperator::JsonExistsAll => "?&",
+                BinaryOperator::JsonContains => "@>",
+                BinaryOperator::JsonContainedBy => "<@",
+                _ => unreachable!(),
+            };
+            let lhs = lower_json_operand(left, scope)?;
+            let rhs = lower_json_operand(right, scope)?;
+            Ok(scope.cypher_call(
+                FUNC_CYPHER_JSON_OP,
+                "cypher_json_op",
+                vec![lit_text(op_str), lhs, rhs],
+            ))
+        }
         other => Err(Error::not_supported(format!(
             "binary operator `{other:?}` not yet supported in direct AST compiler"
         ))),
@@ -1376,6 +1403,144 @@ fn lower_function(
             let args = lower_args(arguments, scope)?;
             Ok(scope.cypher_call(FUNC_SPLIT, "split", args))
         }
+        "isempty" => {
+            let args = lower_args(arguments, scope)?;
+            Ok(scope.cypher_call(FUNC_CYPHER_IS_EMPTY, "cypher_is_empty", args))
+        }
+        "tointegerlist" | "tofloatlist" | "tostringlist" | "tobooleanlist" => {
+            let mut args = vec![lit_text(&lc)];
+            args.extend(lower_args(arguments, scope)?);
+            Ok(scope.cypher_call(FUNC_CYPHER_CAST_LIST, "cypher_cast_list", args))
+        }
+        "exists" => {
+            let arg = arguments
+                .first()
+                .ok_or_else(|| Error::catalog("exists() requires 1 argument"))?;
+            match &arg.value {
+                Expression::PatternPredicate { .. } | Expression::PatternSubquery { .. } => {
+                    lower_expr(&arg.value, scope)
+                }
+                _ => Ok(is_not_null(lower_expr(&arg.value, scope)?)),
+            }
+        }
+        "label" => {
+            let arg = arguments
+                .first()
+                .ok_or_else(|| Error::catalog("label() requires 1 argument"))?;
+            if let Expression::Variable(var) = &arg.value {
+                match scope.vars.get(var) {
+                    Some(VarBinding::OwnedNode {
+                        alias, labels_col, ..
+                    }) => {
+                        return Ok(fn_call(
+                            "json_extract",
+                            vec![qual(alias, labels_col), lit_text("$[0]")],
+                        ));
+                    }
+                    Some(VarBinding::AdoptedNode { source_name, .. }) => {
+                        return Ok(lit_text(source_name));
+                    }
+                    Some(VarBinding::OwnedEdge {
+                        alias, type_col, ..
+                    }) => {
+                        return Ok(qual(alias, type_col));
+                    }
+                    Some(VarBinding::AdoptedEdge { source_name, .. }) => {
+                        return Ok(lit_text(source_name));
+                    }
+                    _ => {}
+                }
+            }
+            lower_expr(&arg.value, scope)
+        }
+        "start_id" => {
+            let arg = arguments
+                .first()
+                .ok_or_else(|| Error::catalog("start_id() requires 1 argument"))?;
+            if let Expression::Variable(var) = &arg.value {
+                match scope.vars.get(var) {
+                    Some(VarBinding::OwnedEdge { alias, src_col, .. }) => {
+                        return Ok(qual(alias, src_col));
+                    }
+                    Some(VarBinding::AdoptedEdge {
+                        alias, start_col, ..
+                    }) => {
+                        return Ok(qual(alias, start_col));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(lit_null())
+        }
+        "end_id" => {
+            let arg = arguments
+                .first()
+                .ok_or_else(|| Error::catalog("end_id() requires 1 argument"))?;
+            if let Expression::Variable(var) = &arg.value {
+                match scope.vars.get(var) {
+                    Some(VarBinding::OwnedEdge { alias, dst_col, .. }) => {
+                        return Ok(qual(alias, dst_col));
+                    }
+                    Some(VarBinding::AdoptedEdge { alias, end_col, .. }) => {
+                        return Ok(qual(alias, end_col));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(lit_null())
+        }
+        "date.statement"
+        | "date.transaction"
+        | "date.realtime"
+        | "time.statement"
+        | "time.transaction"
+        | "time.realtime"
+        | "localtime.statement"
+        | "localtime.transaction"
+        | "localtime.realtime"
+        | "datetime.statement"
+        | "datetime.transaction"
+        | "datetime.realtime"
+        | "localdatetime.statement"
+        | "localdatetime.transaction"
+        | "localdatetime.realtime" => {
+            let base_kind = lc.split('.').next().unwrap_or("datetime");
+            let mut args = vec![lit_text(base_kind)];
+            args.extend(lower_args(arguments, scope)?);
+            Ok(scope.cypher_call(FUNC_TEMPORAL_NOW, "temporal_now", args))
+        }
+        "datetime.fromepoch" => {
+            let args = lower_args(arguments, scope)?;
+            let mut map_args = Vec::new();
+            if let Some(secs) = args.first() {
+                map_args.push(lit_text("epochSeconds"));
+                map_args.push(secs.clone());
+            }
+            if let Some(nanos) = args.get(1) {
+                map_args.push(lit_text("nanosecond"));
+                map_args.push(nanos.clone());
+            }
+            let map_expr = fn_call("json_object", map_args);
+            Ok(scope.cypher_call(
+                FUNC_TEMPORAL_MAKE,
+                "temporal_make",
+                vec![lit_text("datetime"), map_expr],
+            ))
+        }
+        "datetime.fromepochmillis" => {
+            let args = lower_args(arguments, scope)?;
+            let mut map_args = Vec::new();
+            if let Some(ms) = args.first() {
+                map_args.push(lit_text("epochMillis"));
+                map_args.push(ms.clone());
+            }
+            let map_expr = fn_call("json_object", map_args);
+            Ok(scope.cypher_call(
+                FUNC_TEMPORAL_MAKE,
+                "temporal_make",
+                vec![lit_text("datetime"), map_expr],
+            ))
+        }
         "toboolean" | "tobooleanornull" => {
             let args = lower_args(arguments, scope)?;
             Ok(scope.cypher_call(FUNC_CYPHER_TO_BOOLEAN, "cypher_to_boolean", args))
@@ -1645,6 +1810,23 @@ fn restore_var(scope: &mut ExprScope<'_>, var: &str, prev: Option<VarBinding>) {
             scope.vars.remove(var);
         }
     }
+}
+
+fn lower_json_operand(expr: &Expression, scope: &mut ExprScope<'_>) -> Result<Box<ast::Expr>> {
+    if let Expression::Variable(var) = expr {
+        if let Some(
+            VarBinding::OwnedNode {
+                alias, props_col, ..
+            }
+            | VarBinding::OwnedEdge {
+                alias, props_col, ..
+            },
+        ) = scope.vars.get(var)
+        {
+            return Ok(fn_call("json", vec![qual(alias, props_col)]));
+        }
+    }
+    lower_expr(expr, scope)
 }
 
 fn safe_json_array_expr(expr: Box<ast::Expr>) -> Box<ast::Expr> {

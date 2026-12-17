@@ -223,14 +223,8 @@ pub(super) fn cypher_div(args: &[Value]) -> Result<Value> {
                 .ok_or_else(|| cypher_limbo_error(STATUS_DATA_EXCEPTION, "integer overflow in /"))
         }
         (Value::Numeric(a), Value::Numeric(b)) => {
-            let denom = numeric_f64(*b);
-            if denom == 0.0 {
-                return Err(cypher_limbo_error(
-                    STATUS_DIVISION_BY_ZERO,
-                    "division by zero",
-                ));
-            }
-            Ok(Value::from_f64(numeric_f64(*a) / denom))
+            // Cypher float division follows IEEE 754 (returns +/-Infinity or NaN on / 0.0).
+            Ok(Value::from_f64(numeric_f64(*a) / numeric_f64(*b)))
         }
         _ => Err(cypher_limbo_error(
             STATUS_DATA_EXCEPTION,
@@ -508,6 +502,257 @@ fn deep_equal(left: &JsonValue, right: &JsonValue) -> Option<bool> {
             }
         }
         _ => Some(false),
+    }
+}
+
+pub(super) fn cypher_json_op(args: &[Value]) -> Result<Value> {
+    let (Some(Value::Text(op)), Some(left), Some(right)) = (args.first(), args.get(1), args.get(2))
+    else {
+        return Ok(Value::Null);
+    };
+    if matches!(left, Value::Null) || matches!(right, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let lhs = to_comparison_json(left);
+    match op.as_str() {
+        "->" => Ok(json_step(&lhs, &to_comparison_json(right))
+            .map(json_value_to_turso)
+            .unwrap_or(Value::Null)),
+        "->>" => Ok(json_step(&lhs, &to_comparison_json(right))
+            .map(json_value_to_text)
+            .unwrap_or(Value::Null)),
+        "#>" | "#>>" => {
+            let rhs = to_comparison_json(right);
+            let JsonValue::Array(steps) = rhs else {
+                return Err(cypher_limbo_error(
+                    STATUS_DATA_EXCEPTION,
+                    "path operator requires a list right-hand operand",
+                ));
+            };
+            let mut cur = &lhs;
+            for step in &steps {
+                let Some(next) = json_step(cur, step) else {
+                    return Ok(Value::Null);
+                };
+                cur = next;
+            }
+            if op.as_str() == "#>>" {
+                Ok(json_value_to_text(cur))
+            } else {
+                Ok(json_value_to_turso(cur))
+            }
+        }
+        "?" => {
+            let key = match right {
+                Value::Text(s) => {
+                    // Reject JSON arrays/objects as key for `?` (return false per AGE/PG).
+                    if parse_json_container(s.as_str()).is_some() {
+                        return Ok(Value::from_i64(0));
+                    }
+                    s.as_str()
+                }
+                _ => return Ok(Value::from_i64(0)),
+            };
+            let found = json_key_exists(&lhs, key);
+            Ok(Value::from_i64(i64::from(found)))
+        }
+        "?|" | "?&" => {
+            let rhs = to_comparison_json(right);
+            let JsonValue::Array(items) = rhs else {
+                return Err(cypher_limbo_error(
+                    STATUS_DATA_EXCEPTION,
+                    "key-existence list operator requires a list right-hand operand",
+                ));
+            };
+            let found = if op.as_str() == "?|" {
+                items
+                    .iter()
+                    .any(|item| item.as_str().is_some_and(|key| json_key_exists(&lhs, key)))
+            } else {
+                items
+                    .iter()
+                    .all(|item| item.as_str().is_some_and(|key| json_key_exists(&lhs, key)))
+            };
+            Ok(Value::from_i64(i64::from(found)))
+        }
+        "@>" => {
+            let rhs = to_comparison_json(right);
+            Ok(Value::from_i64(i64::from(json_contains(&lhs, &rhs))))
+        }
+        "<@" => {
+            let rhs = to_comparison_json(right);
+            Ok(Value::from_i64(i64::from(json_contains(&rhs, &lhs))))
+        }
+        other => Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            format!("unsupported json operator `{other}`"),
+        )),
+    }
+}
+
+pub(super) fn cypher_is_empty(args: &[Value]) -> Result<Value> {
+    let Some(arg) = args.first() else {
+        return Ok(Value::Null);
+    };
+    match arg {
+        Value::Null => Ok(Value::Null),
+        Value::Text(s) => {
+            if let Some(container) = parse_json_container(s.as_str()) {
+                let empty = match container {
+                    JsonValue::Array(a) => a.is_empty(),
+                    JsonValue::Object(m) => m.is_empty(),
+                    _ => false,
+                };
+                Ok(Value::from_i64(i64::from(empty)))
+            } else {
+                Ok(Value::from_i64(i64::from(s.as_str().is_empty())))
+            }
+        }
+        _ => Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "InvalidArgumentType: isEmpty() requires a list, map, or string",
+        )),
+    }
+}
+
+pub(super) fn cypher_cast_list(args: &[Value]) -> Result<Value> {
+    let (Some(Value::Text(kind)), Some(list_val)) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(list_val, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let Value::Text(text) = list_val else {
+        return Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            format!("InvalidArgumentType: {}() requires a list", kind.as_str()),
+        ));
+    };
+    let Some(JsonValue::Array(items)) = parse_json_container(text.as_str()) else {
+        return Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            format!("InvalidArgumentType: {}() requires a list", kind.as_str()),
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let converted = match kind.as_str() {
+            "tointegerlist" => match &item {
+                JsonValue::Number(n) => n
+                    .as_i64()
+                    .or_else(|| n.as_f64().map(|f| f as i64))
+                    .map(JsonValue::from)
+                    .unwrap_or(JsonValue::Null),
+                JsonValue::String(s) => s
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .or_else(|| s.trim().parse::<f64>().ok().map(|f| f as i64))
+                    .map(JsonValue::from)
+                    .unwrap_or(JsonValue::Null),
+                JsonValue::Bool(b) => JsonValue::from(i64::from(*b)),
+                _ => JsonValue::Null,
+            },
+            "tofloatlist" => match &item {
+                JsonValue::Number(n) => n
+                    .as_f64()
+                    .and_then(serde_json::Number::from_f64)
+                    .map(JsonValue::Number)
+                    .unwrap_or(JsonValue::Null),
+                JsonValue::String(s) => s
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map(JsonValue::Number)
+                    .unwrap_or(JsonValue::Null),
+                _ => JsonValue::Null,
+            },
+            "tostringlist" => match &item {
+                JsonValue::Null => JsonValue::Null,
+                JsonValue::String(s) => JsonValue::String(s.clone()),
+                JsonValue::Bool(b) => JsonValue::String(b.to_string()),
+                JsonValue::Number(n) => JsonValue::String(n.to_string()),
+                _ => JsonValue::Null,
+            },
+            "tobooleanlist" => match &item {
+                JsonValue::Bool(b) => JsonValue::Bool(*b),
+                JsonValue::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "true" => JsonValue::Bool(true),
+                    "false" => JsonValue::Bool(false),
+                    _ => JsonValue::Null,
+                },
+                _ => JsonValue::Null,
+            },
+            _ => JsonValue::Null,
+        };
+        out.push(converted);
+    }
+    Ok(render_json(&JsonValue::Array(out)))
+}
+
+fn json_step<'a>(cur: &'a JsonValue, step: &JsonValue) -> Option<&'a JsonValue> {
+    match cur {
+        JsonValue::Object(map) => step.as_str().and_then(|k| map.get(k)),
+        JsonValue::Array(arr) => {
+            let raw_idx = step
+                .as_i64()
+                .or_else(|| step.as_str().and_then(|s| s.parse::<i64>().ok()))?;
+            let len = arr.len() as i64;
+            let resolved = if raw_idx < 0 { len + raw_idx } else { raw_idx };
+            if resolved < 0 || resolved >= len {
+                None
+            } else {
+                arr.get(resolved as usize)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn json_key_exists(lhs: &JsonValue, key: &str) -> bool {
+    match lhs {
+        JsonValue::Object(map) => map.contains_key(key),
+        JsonValue::Array(arr) => arr.iter().any(|v| v.as_str() == Some(key)),
+        _ => false,
+    }
+}
+
+fn json_contains(lhs: &JsonValue, rhs: &JsonValue) -> bool {
+    match (lhs, rhs) {
+        (JsonValue::Object(la), JsonValue::Object(rb)) => rb
+            .iter()
+            .all(|(k, rv)| la.get(k).is_some_and(|lv| json_contains(lv, rv))),
+        (JsonValue::Array(la), JsonValue::Array(rb)) => rb
+            .iter()
+            .all(|rv| la.iter().any(|lv| json_contains(lv, rv))),
+        (JsonValue::Array(la), scalar) => la.iter().any(|lv| json_contains(lv, scalar)),
+        (JsonValue::Number(a), JsonValue::Number(b)) => a.as_f64() == b.as_f64(),
+        _ => lhs == rhs,
+    }
+}
+
+fn json_value_to_turso(v: &JsonValue) -> Value {
+    match v {
+        JsonValue::Null => Value::Null,
+        JsonValue::Bool(b) => Value::from_i64(i64::from(*b)),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::from_i64(i)
+            } else {
+                Value::from_f64(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        JsonValue::String(s) => Value::build_text(s.clone()),
+        other => Value::build_text(other.to_string()),
+    }
+}
+
+fn json_value_to_text(v: &JsonValue) -> Value {
+    match v {
+        JsonValue::Null => Value::Null,
+        JsonValue::String(s) => Value::build_text(s.clone()),
+        other => Value::build_text(other.to_string()),
     }
 }
 

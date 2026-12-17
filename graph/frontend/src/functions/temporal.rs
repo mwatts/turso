@@ -152,23 +152,40 @@ pub(super) fn duration_make(args: &[Value]) -> Result<Value> {
     if args.len() == 1 {
         if let Value::Text(text) = &args[0] {
             if let Ok(JsonValue::Object(map)) = serde_json::from_str::<JsonValue>(text.as_str()) {
-                let years = map_i64(&map, "years");
-                let quarters = map_i64(&map, "quarters");
-                let months = map_i64(&map, "months");
-                let weeks = map_i64(&map, "weeks");
-                let days = map_i64(&map, "days");
-                let hours = map_i64(&map, "hours");
-                let minutes = map_i64(&map, "minutes");
-                let seconds = map_i64(&map, "seconds");
-                let millis = map_i64(&map, "milliseconds");
-                let micros = map_i64(&map, "microseconds");
-                let nanos = map_i64(&map, "nanoseconds");
-                let total_months = years * 12 + quarters * 3 + months;
-                let total_days = weeks * 7 + days;
-                let total_secs = hours * 3600 + minutes * 60 + seconds;
-                let total_nanos = millis * 1_000_000 + micros * 1_000 + nanos;
+                let years = map_f64(&map, "years");
+                let quarters = map_f64(&map, "quarters");
+                let months = map_f64(&map, "months");
+                let weeks = map_f64(&map, "weeks");
+                let days = map_f64(&map, "days");
+                let hours = map_f64(&map, "hours");
+                let minutes = map_f64(&map, "minutes");
+                let seconds = map_f64(&map, "seconds");
+                let millis = map_f64(&map, "milliseconds");
+                let micros = map_f64(&map, "microseconds");
+                let nanos = map_f64(&map, "nanoseconds");
+
+                // Cascade fractional months via exact Gregorian average month
+                // (365.2425 / 12 days = 2,629,746 seconds) per openCypher.
+                let f_months = years * 12.0 + quarters * 3.0 + months;
+                let whole_months = f_months.trunc() as i64;
+                let month_rem_secs = (f_months - f_months.trunc()) * 2_629_746.0;
+
+                let f_days = weeks * 7.0 + days + (month_rem_secs / 86_400.0).trunc();
+                let whole_days = f_days.trunc() as i64;
+                let day_rem_secs =
+                    (f_days - f_days.trunc()) * 86_400.0 + (month_rem_secs % 86_400.0);
+
+                let f_secs = hours * 3600.0
+                    + minutes * 60.0
+                    + seconds
+                    + day_rem_secs
+                    + millis * 1e-3
+                    + micros * 1e-6
+                    + nanos * 1e-9;
+                let whole_secs = f_secs.trunc() as i64;
+                let whole_nanos = ((f_secs - f_secs.trunc()) * 1e9).round() as i64;
                 return Ok(Value::build_text(
-                    Dur::normalize(total_months, total_days, total_secs, total_nanos).render(),
+                    Dur::normalize(whole_months, whole_days, whole_secs, whole_nanos).render(),
                 ));
             }
             return duration_parse(args);
@@ -862,9 +879,30 @@ fn parse_date(text: &str) -> Result<NaiveDate> {
 }
 
 fn parse_time(text: &str) -> Result<NaiveTime> {
-    for fmt in ["%H:%M:%S%.f", "%H:%M:%S", "%H:%M"] {
-        if let Ok(time) = NaiveTime::parse_from_str(text, fmt) {
+    let norm = if text.contains(',') {
+        std::borrow::Cow::Owned(text.replace(',', "."))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let s = norm.as_ref();
+    for fmt in [
+        "%H:%M:%S%.f",
+        "%H:%M:%S",
+        "%H:%M",
+        "%H%M%S%.f",
+        "%H%M%S",
+        "%H%M",
+    ] {
+        if let Ok(time) = NaiveTime::parse_from_str(s, fmt) {
             return Ok(time);
+        }
+    }
+    // Compact hour-only ISO-8601 time: `HH` (e.g. `22` -> `22:00:00`).
+    if s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(hour) = s.parse::<u32>() {
+            if let Some(time) = NaiveTime::from_hms_opt(hour, 0, 0) {
+                return Ok(time);
+            }
         }
     }
     Err(cypher_limbo_error(
@@ -1141,10 +1179,6 @@ fn arg_i64(value: Option<&Value>) -> Option<i64> {
         Some(Value::Numeric(Numeric::Float(v))) => Some(f64::from(*v) as i64),
         _ => None,
     }
-}
-
-fn map_i64(map: &serde_json::Map<String, JsonValue>, key: &str) -> i64 {
-    map.get(key).and_then(JsonValue::as_i64).unwrap_or(0)
 }
 
 fn opt_map_i64(map: &serde_json::Map<String, JsonValue>, key: &str) -> Option<i64> {
@@ -1519,21 +1553,27 @@ fn coerce_temporal_kind(kind: &str, temporal: Temporal) -> Result<Temporal> {
 
 fn compute_duration_between(start: &Temporal, end: &Temporal, mode: &str) -> Result<Dur> {
     let mode_lc = mode.to_ascii_lowercase();
+    let start_date = extract_temporal_date(start);
+    let end_date = extract_temporal_date(end);
+
     if mode_lc == "seconds" || mode_lc == "inseconds" {
+        if start_date.is_none() || end_date.is_none() {
+            let (sa, na) = extract_time_secs_nanos(start);
+            let (sb, nb) = extract_time_secs_nanos(end);
+            return Ok(Dur::normalize(0, 0, sb - sa, nb - na));
+        }
         let (sa, na) = temporal_epoch_secs_nanos(start)?;
         let (sb, nb) = temporal_epoch_secs_nanos(end)?;
         return Ok(Dur::normalize(0, 0, sb - sa, nb - na));
     }
     if mode_lc == "days" || mode_lc == "indays" {
-        if let (Some(da), Some(db)) = (extract_temporal_date(start), extract_temporal_date(end)) {
+        if let (Some(da), Some(db)) = (start_date, end_date) {
             return Ok(Dur::normalize(0, (db - da).num_days(), 0, 0));
         }
-        let (sa, _) = temporal_epoch_secs_nanos(start)?;
-        let (sb, _) = temporal_epoch_secs_nanos(end)?;
-        return Ok(Dur::normalize(0, (sb - sa) / 86_400, 0, 0));
+        return Ok(Dur::default());
     }
     if mode_lc == "months" || mode_lc == "inmonths" {
-        if let (Some(da), Some(db)) = (extract_temporal_date(start), extract_temporal_date(end)) {
+        if let (Some(da), Some(db)) = (start_date, end_date) {
             let mut months = i64::from(db.year() - da.year()) * 12
                 + i64::from(db.month() as i32 - da.month() as i32);
             if months > 0 && db.day() < da.day() {
@@ -1545,27 +1585,87 @@ fn compute_duration_between(start: &Temporal, end: &Temporal, mode: &str) -> Res
         }
         return Ok(Dur::default());
     }
-    // Default `between` mode: calendar months + remaining days + time diff.
-    if let (Temporal::Date(a), Temporal::Date(b)) = (start, end) {
-        let mut months =
-            i64::from(b.year() - a.year()) * 12 + i64::from(b.month() as i32 - a.month() as i32);
-        let shifted = add_months_days(*a, months, 0)?;
-        let mut days = (*b - shifted).num_days();
+    // Default `between` mode:
+    // 1. If either side is time-only (no date), compare time-of-day only.
+    let (Some(da), Some(db)) = (start_date, end_date) else {
+        let (sa, na) = extract_time_secs_nanos(start);
+        let (sb, nb) = extract_time_secs_nanos(end);
+        return Ok(Dur::normalize(0, 0, sb - sa, nb - na));
+    };
+    // 2. Both have dates: compute calendar months + remaining days + time diff,
+    // borrowing/carrying days so days and sub-day time share the same sign.
+    let (ta_s, ta_ns) = extract_time_secs_nanos(start);
+    let (tb_s, tb_ns) = extract_time_secs_nanos(end);
+    let mut time_ns =
+        i128::from(tb_s - ta_s) * i128::from(NANOS_PER_SECOND) + i128::from(tb_ns - ta_ns);
+    let mut months =
+        i64::from(db.year() - da.year()) * 12 + i64::from(db.month() as i32 - da.month() as i32);
+    let shifted = add_months_days(da, months, 0)?;
+    let mut days = (db - shifted).num_days();
+    let day_ns = 86_400i128 * i128::from(NANOS_PER_SECOND);
+    let forward = (db > da) || (db == da && time_ns >= 0);
+    if forward {
+        if time_ns < 0 {
+            days -= 1;
+            time_ns += day_ns;
+        }
         if months > 0 && days < 0 {
             months -= 1;
-            days = (*b - add_months_days(*a, months, 0)?).num_days();
-        } else if months < 0 && days > 0 {
-            months += 1;
-            days = (*b - add_months_days(*a, months, 0)?).num_days();
+            let shifted2 = add_months_days(da, months, 0)?;
+            days = (db - shifted2).num_days()
+                - if tb_s < ta_s || (tb_s == ta_s && tb_ns < ta_ns) {
+                    1
+                } else {
+                    0
+                };
         }
-        return Ok(Dur::normalize(months, days, 0, 0));
+    } else {
+        if time_ns > 0 {
+            days += 1;
+            time_ns -= day_ns;
+        }
+        if months < 0 && days > 0 {
+            months += 1;
+            let shifted2 = add_months_days(da, months, 0)?;
+            days = (db - shifted2).num_days()
+                + if tb_s > ta_s || (tb_s == ta_s && tb_ns > ta_ns) {
+                    1
+                } else {
+                    0
+                };
+        }
     }
-    let (sa, na) = temporal_epoch_secs_nanos(start)?;
-    let (sb, nb) = temporal_epoch_secs_nanos(end)?;
-    let total_secs = sb - sa;
-    let days = total_secs / 86_400;
-    let rem_secs = total_secs % 86_400;
-    Ok(Dur::normalize(0, days, rem_secs, nb - na))
+    let rem_secs = (time_ns / i128::from(NANOS_PER_SECOND)) as i64;
+    let rem_nanos = (time_ns % i128::from(NANOS_PER_SECOND)) as i64;
+    Ok(Dur::normalize(months, days, rem_secs, rem_nanos))
+}
+
+fn map_f64(map: &serde_json::Map<String, JsonValue>, key: &str) -> f64 {
+    map.get(key).and_then(JsonValue::as_f64).unwrap_or(0.0)
+}
+
+fn extract_time_secs_nanos(t: &Temporal) -> (i64, i64) {
+    match t {
+        Temporal::Date(_) => (0, 0),
+        Temporal::LocalTime(tm) => (
+            i64::from(tm.num_seconds_from_midnight()),
+            i64::from(tm.nanosecond()),
+        ),
+        Temporal::OffsetTime { time, offset_secs } => (
+            i64::from(time.num_seconds_from_midnight()) - i64::from(*offset_secs),
+            i64::from(time.nanosecond()),
+        ),
+        Temporal::LocalDateTime(dt) => (
+            i64::from(dt.time().num_seconds_from_midnight()),
+            i64::from(dt.time().nanosecond()),
+        ),
+        Temporal::ZonedDateTime {
+            local, offset_secs, ..
+        } => (
+            i64::from(local.time().num_seconds_from_midnight()) - i64::from(*offset_secs),
+            i64::from(local.time().nanosecond()),
+        ),
+    }
 }
 
 fn extract_temporal_date(t: &Temporal) -> Option<NaiveDate> {

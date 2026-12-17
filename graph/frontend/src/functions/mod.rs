@@ -53,8 +53,11 @@ pub(crate) const FUNC_CYPHER_RANGE: FunctionId = FunctionId(21);
 pub(crate) const FUNC_CYPHER_REVERSE: FunctionId = FunctionId(22);
 pub(crate) const FUNC_CYPHER_TO_BOOLEAN: FunctionId = FunctionId(23);
 pub(crate) const FUNC_CYPHER_PROP_GET: FunctionId = FunctionId(24);
+pub(crate) const FUNC_CYPHER_JSON_OP: FunctionId = FunctionId(25);
+pub(crate) const FUNC_CYPHER_IS_EMPTY: FunctionId = FunctionId(26);
+pub(crate) const FUNC_CYPHER_CAST_LIST: FunctionId = FunctionId(27);
 
-pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 24] = [
+pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 27] = [
     CypherFuncSpec {
         id: FUNC_DURATION_MAKE,
         name: "duration_make",
@@ -247,6 +250,30 @@ pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 24] = [
         strict: false,
         leakproof: false,
     },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_JSON_OP,
+        name: "cypher_json_op",
+        arity: FunctionArity::Exact(3),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_IS_EMPTY,
+        name: "cypher_is_empty",
+        arity: FunctionArity::Exact(1),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_CAST_LIST,
+        name: "cypher_cast_list",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
 ];
 
 pub(crate) fn spec_by_id(id: FunctionId) -> Option<&'static CypherFuncSpec> {
@@ -280,6 +307,9 @@ pub(crate) fn eval_function(id: FunctionId, args: &[Value]) -> Result<Value> {
         FUNC_CYPHER_REVERSE => cypher_ops::cypher_reverse(args),
         FUNC_CYPHER_TO_BOOLEAN => cypher_ops::cypher_to_boolean(args),
         FUNC_CYPHER_PROP_GET => cypher_ops::cypher_prop_get(args),
+        FUNC_CYPHER_JSON_OP => cypher_ops::cypher_json_op(args),
+        FUNC_CYPHER_IS_EMPTY => cypher_ops::cypher_is_empty(args),
+        FUNC_CYPHER_CAST_LIST => cypher_ops::cypher_cast_list(args),
         other => Err(crate::error::cypher_limbo_error(
             crate::error::STATUS_INTERNAL_ERROR,
             format!("unknown graph function id {}", other.0),
