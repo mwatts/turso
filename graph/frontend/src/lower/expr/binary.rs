@@ -6,8 +6,8 @@ use turso_graph_cypher::{BinaryOperator, Expression, Spanned};
 use crate::error::{Error, Result};
 use crate::functions::{
     FUNC_CYPHER_ADD, FUNC_CYPHER_COMPARE, FUNC_CYPHER_CONCAT, FUNC_CYPHER_DIV, FUNC_CYPHER_EQUALS,
-    FUNC_CYPHER_IN, FUNC_CYPHER_JSON_OP, FUNC_CYPHER_REGEX_MATCH, FUNC_CYPHER_STR_PRED,
-    FUNC_CYPHER_SUB,
+    FUNC_CYPHER_IN, FUNC_CYPHER_JSON_OP, FUNC_CYPHER_MUL, FUNC_CYPHER_REGEX_MATCH,
+    FUNC_CYPHER_STR_PRED, FUNC_CYPHER_SUB,
 };
 use crate::lower::ast_builder::{
     and_all, bin, exists, fn_call, is_null, lit_bool, lit_int, lit_null, lit_text, one_select,
@@ -132,11 +132,15 @@ pub(super) fn lower_binary(
                 Ok(scope.cypher_call(FUNC_CYPHER_SUB, "cypher_sub", vec![l, r]))
             }
         }
-        BinaryOperator::Multiply => Ok(bin(
-            lower_expr(left, scope)?,
-            ast::Operator::Multiply,
-            lower_expr(right, scope)?,
-        )),
+        BinaryOperator::Multiply => {
+            let l = lower_expr(left, scope)?;
+            let r = lower_expr(right, scope)?;
+            if is_definitely_numeric(left) && is_definitely_numeric(right) {
+                Ok(bin(l, ast::Operator::Multiply, r))
+            } else {
+                Ok(scope.cypher_call(FUNC_CYPHER_MUL, "cypher_mul", vec![l, r]))
+            }
+        }
         BinaryOperator::Divide => {
             let l = lower_expr(left, scope)?;
             let r = lower_expr(right, scope)?;

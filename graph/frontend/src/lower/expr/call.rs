@@ -19,7 +19,8 @@ use crate::lower::ast_builder::{
 };
 
 use super::{
-    is_definitely_numeric, is_json_array_expr, lower_args, lower_expr, ExprScope, VarBinding,
+    contains_aggregate, is_definitely_numeric, is_json_array_expr, lower_args, lower_expr,
+    ExprScope, VarBinding,
 };
 
 pub(crate) fn lower_function(
@@ -30,6 +31,37 @@ pub(crate) fn lower_function(
     scope: &mut ExprScope<'_>,
 ) -> Result<Box<ast::Expr>> {
     let lc = fn_name.to_ascii_lowercase();
+    if !matches!(
+        lc.as_str(),
+        "exists" | "shortestpath" | "allshortestpaths" | "size"
+    ) && arguments
+        .iter()
+        .any(|a| matches!(a.value, Expression::PatternPredicate { .. }))
+    {
+        return Err(Error::cypher(
+            crate::error::STATUS_SYNTAX_ERROR,
+            "UnexpectedSyntax: pattern expression cannot be used as a function argument",
+        ));
+    }
+    if matches!(
+        lc.as_str(),
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "collect"
+            | "stdev"
+            | "stdevp"
+            | "percentilecont"
+            | "percentiledisc"
+    ) && arguments.iter().any(|a| contains_aggregate(&a.value))
+    {
+        return Err(Error::cypher(
+            crate::error::STATUS_SYNTAX_ERROR,
+            "NestedAggregation: aggregate functions cannot be nested",
+        ));
+    }
     if star && lc == "count" {
         return Ok(fn_call_star("count"));
     }

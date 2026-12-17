@@ -26,13 +26,14 @@ pub(super) struct Dur {
 
 impl Dur {
     pub(super) fn normalize(months: i64, days: i64, seconds: i64, nanos: i64) -> Self {
-        let extra_secs = nanos / NANOS_PER_SECOND;
-        let rem_nanos = nanos % NANOS_PER_SECOND;
+        let total_nanos = i128::from(seconds) * i128::from(NANOS_PER_SECOND) + i128::from(nanos);
+        let norm_secs = total_nanos.div_euclid(i128::from(NANOS_PER_SECOND)) as i64;
+        let norm_nanos = total_nanos.rem_euclid(i128::from(NANOS_PER_SECOND)) as i64;
         Self {
             months,
             days,
-            seconds: seconds.saturating_add(extra_secs),
-            nanos: rem_nanos,
+            seconds: norm_secs,
+            nanos: norm_nanos,
         }
     }
 
@@ -219,6 +220,7 @@ pub(in crate::functions) fn duration_get(args: &[Value]) -> Result<Value> {
     })?;
     let total_nanos =
         i128::from(dur.seconds) * i128::from(NANOS_PER_SECOND) + i128::from(dur.nanos);
+    let trunc_secs = (total_nanos / i128::from(NANOS_PER_SECOND)) as i64;
     let val = match field.as_str().to_ascii_lowercase().as_str() {
         "years" => dur.months / 12,
         "quarters" => dur.months / 3,
@@ -229,11 +231,11 @@ pub(in crate::functions) fn duration_get(args: &[Value]) -> Result<Value> {
         "weeks" => dur.days / 7,
         "days" => dur.days,
         "daysofweek" => dur.days % 7,
-        "hours" => dur.seconds / 3600,
-        "minutes" => dur.seconds / 60,
-        "minutesofhour" => (dur.seconds / 60) % 60,
+        "hours" => trunc_secs / 3600,
+        "minutes" => trunc_secs / 60,
+        "minutesofhour" => (trunc_secs / 60) % 60,
         "seconds" => dur.seconds,
-        "secondsofminute" => dur.seconds % 60,
+        "secondsofminute" => trunc_secs % 60,
         "milliseconds" => (total_nanos / 1_000_000) as i64,
         "millisecondsofsecond" => dur.nanos / 1_000_000,
         "microseconds" => (total_nanos / 1_000) as i64,
@@ -288,13 +290,13 @@ pub(in crate::functions) fn try_duration_scale(raw: &str, factor: f64) -> Option
     let m_f = (dur.months as f64) * factor;
     let whole_m = m_f.trunc() as i64;
     let rem_m = m_f - (whole_m as f64);
-    let d_f = (dur.days as f64) * factor + rem_m * 30.4375;
+    let d_f = (dur.days as f64) * factor + rem_m * (2_629_746.0 / 86_400.0);
     let whole_d = d_f.trunc() as i64;
     let rem_d = d_f - (whole_d as f64);
     let s_f = (dur.seconds as f64) * factor + rem_d * 86_400.0;
     let whole_s = s_f.trunc() as i64;
     let rem_s = s_f - (whole_s as f64);
-    let total_ns = ((dur.nanos as f64) * factor + rem_s * 1_000_000_000.0).round() as i64;
+    let total_ns = ((dur.nanos as f64) * factor + rem_s * 1_000_000_000.0).trunc() as i64;
     Some(Ok(Value::build_text(
         Dur::normalize(whole_m, whole_d, whole_s, total_ns).render(),
     )))
@@ -375,14 +377,19 @@ fn parse_iso_section(
                         let extra_m = (frac_months_ns / i128::from(NANOS_PER_SECOND)) as i64;
                         let rem_m_ns = frac_months_ns % i128::from(NANOS_PER_SECOND);
                         *months = months.checked_add(extra_m)?;
-                        add_fractional_days(rem_m_ns * 304_375 / 10_000, days, seconds, nanos)?;
+                        add_fractional_days(
+                            rem_m_ns * 30_436_875 / 1_000_000,
+                            days,
+                            seconds,
+                            nanos,
+                        )?;
                     }
                 }
                 (false, 'M') => {
                     *months = months.checked_add(whole)?;
                     if frac_nanos != 0 {
                         add_fractional_days(
-                            i128::from(frac_nanos) * 304_375 / 10_000,
+                            i128::from(frac_nanos) * 30_436_875 / 1_000_000,
                             days,
                             seconds,
                             nanos,
@@ -504,6 +511,60 @@ fn compute_duration_between(start: &Temporal, end: &Temporal, mode: &str) -> Res
     };
 
     if mode_lc == "seconds" || mode_lc == "inseconds" {
+        if let (
+            Temporal::ZonedDateTime {
+                local: la,
+                zone_name: Some(tz),
+                ..
+            },
+            other,
+        ) = (start, end)
+        {
+            if !has_zone(other) {
+                let other_local = match other {
+                    Temporal::LocalDateTime(lb) => *lb,
+                    Temporal::Date(db) => db.and_hms_opt(0, 0, 0).expect("midnight is valid"),
+                    Temporal::LocalTime(tb) => la.date().and_time(*tb),
+                    _ => unreachable!(),
+                };
+                let (other_off, _) = super::parse::resolve_zone(Some(tz.as_str()), other_local)?;
+                let promoted = Temporal::ZonedDateTime {
+                    local: other_local,
+                    offset_secs: other_off,
+                    zone_name: Some(tz.clone()),
+                };
+                let (sa, na) = temporal_epoch_secs_nanos(start)?;
+                let (sb, nb) = temporal_epoch_secs_nanos(&promoted)?;
+                return Ok(Dur::normalize(0, 0, sb - sa, nb - na));
+            }
+        }
+        if let (
+            other,
+            Temporal::ZonedDateTime {
+                local: lb,
+                zone_name: Some(tz),
+                ..
+            },
+        ) = (start, end)
+        {
+            if !has_zone(other) {
+                let other_local = match other {
+                    Temporal::LocalDateTime(la) => *la,
+                    Temporal::Date(da) => da.and_hms_opt(0, 0, 0).expect("midnight is valid"),
+                    Temporal::LocalTime(ta) => lb.date().and_time(*ta),
+                    _ => unreachable!(),
+                };
+                let (other_off, _) = super::parse::resolve_zone(Some(tz.as_str()), other_local)?;
+                let promoted = Temporal::ZonedDateTime {
+                    local: other_local,
+                    offset_secs: other_off,
+                    zone_name: Some(tz.clone()),
+                };
+                let (sa, na) = temporal_epoch_secs_nanos(&promoted)?;
+                let (sb, nb) = temporal_epoch_secs_nanos(end)?;
+                return Ok(Dur::normalize(0, 0, sb - sa, nb - na));
+            }
+        }
         if start_date.is_none() || end_date.is_none() {
             let (sa, na) = wall_time(start);
             let (sb, nb) = wall_time(end);
@@ -522,17 +583,31 @@ fn compute_duration_between(start: &Temporal, end: &Temporal, mode: &str) -> Res
     }
     if mode_lc == "days" || mode_lc == "indays" {
         if let (Some(da), Some(db)) = (start_date, end_date) {
-            return Ok(Dur::normalize(0, (db - da).num_days(), 0, 0));
+            let (ta_s, ta_ns) = wall_time(start);
+            let (tb_s, tb_ns) = wall_time(end);
+            let time_ns =
+                i128::from(tb_s - ta_s) * i128::from(NANOS_PER_SECOND) + i128::from(tb_ns - ta_ns);
+            let mut days = (db - da).num_days();
+            if days > 0 && time_ns < 0 {
+                days -= 1;
+            } else if days < 0 && time_ns > 0 {
+                days += 1;
+            }
+            return Ok(Dur::normalize(0, days, 0, 0));
         }
         return Ok(Dur::default());
     }
     if mode_lc == "months" || mode_lc == "inmonths" {
         if let (Some(da), Some(db)) = (start_date, end_date) {
+            let (ta_s, ta_ns) = wall_time(start);
+            let (tb_s, tb_ns) = wall_time(end);
+            let time_ns =
+                i128::from(tb_s - ta_s) * i128::from(NANOS_PER_SECOND) + i128::from(tb_ns - ta_ns);
             let mut months = i64::from(db.year() - da.year()) * 12
                 + i64::from(db.month() as i32 - da.month() as i32);
-            if months > 0 && db.day() < da.day() {
+            if months > 0 && (db.day() < da.day() || (db.day() == da.day() && time_ns < 0)) {
                 months -= 1;
-            } else if months < 0 && db.day() > da.day() {
+            } else if months < 0 && (db.day() > da.day() || (db.day() == da.day() && time_ns > 0)) {
                 months += 1;
             }
             return Ok(Dur::normalize(months, 0, 0, 0));

@@ -208,6 +208,65 @@ pub(super) fn cypher_concat(args: &[Value]) -> Result<Value> {
     }
 }
 
+pub(super) fn cypher_mul(args: &[Value]) -> Result<Value> {
+    let (Some(left), Some(right)) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(left, Value::Null) || matches!(right, Value::Null) {
+        return Ok(Value::Null);
+    }
+    match (left, right) {
+        (Value::Numeric(Numeric::Integer(a)), Value::Numeric(Numeric::Integer(b))) => Ok(a
+            .checked_mul(*b)
+            .map(Value::from_i64)
+            .unwrap_or_else(|| Value::from_f64((*a as f64) * (*b as f64)))),
+        (Value::Numeric(a), Value::Numeric(b)) => {
+            Ok(Value::from_f64(numeric_f64(*a) * numeric_f64(*b)))
+        }
+        (Value::Text(dur_raw), Value::Numeric(factor))
+        | (Value::Numeric(factor), Value::Text(dur_raw)) => {
+            if let Some(res) =
+                super::temporal::try_duration_scale(dur_raw.as_str(), numeric_f64(*factor))
+            {
+                return res;
+            }
+            Err(cypher_limbo_error(
+                STATUS_DATA_EXCEPTION,
+                "incompatible operand types for *",
+            ))
+        }
+        _ => Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "incompatible operand types for *",
+        )),
+    }
+}
+
+pub(super) fn cypher_limit_int(args: &[Value]) -> Result<Value> {
+    let Some(val) = args.first() else {
+        return Ok(Value::Null);
+    };
+    match val {
+        Value::Numeric(Numeric::Integer(i)) => {
+            if *i < 0 {
+                return Err(cypher_limbo_error(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    format!("NegativeIntegerArgument: SKIP/LIMIT cannot be negative ({i})"),
+                ));
+            }
+            Ok(Value::from_i64(*i))
+        }
+        Value::Numeric(Numeric::Float(_)) => Err(cypher_limbo_error(
+            crate::error::STATUS_SYNTAX_ERROR,
+            "InvalidArgumentType: SKIP/LIMIT requires an integer, not a float",
+        )),
+        _ => Err(cypher_limbo_error(
+            crate::error::STATUS_SYNTAX_ERROR,
+            "InvalidArgumentType: SKIP/LIMIT requires a non-negative integer",
+        )),
+    }
+}
+
 pub(super) fn cypher_div(args: &[Value]) -> Result<Value> {
     let (Some(left), Some(right)) = (args.first(), args.get(1)) else {
         return Ok(Value::Null);
@@ -420,7 +479,10 @@ pub(super) fn cypher_prop_get(args: &[Value]) -> Result<Value> {
         ));
     }
     let Value::Text(raw) = base else {
-        return Ok(Value::Null);
+        return Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "InvalidArgumentType: property access requires a map, node, relationship, or temporal value",
+        ));
     };
     let text = raw.as_str();
     if let Some(JsonValue::Object(map)) = parse_json_container(text) {
@@ -441,7 +503,10 @@ pub(super) fn cypher_prop_get(args: &[Value]) -> Result<Value> {
     if let Some(res) = super::temporal::try_temporal_or_duration_get(text, prop_name) {
         return res;
     }
-    Ok(Value::Null)
+    Err(cypher_limbo_error(
+        STATUS_DATA_EXCEPTION,
+        "InvalidArgumentType: property access requires a map, node, relationship, or temporal value",
+    ))
 }
 
 fn numeric_f64(value: Numeric) -> f64 {

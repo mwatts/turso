@@ -408,6 +408,7 @@ impl GraphConnection {
         cypher: &str,
         params: &Parameters,
     ) -> Result<QueryResult> {
+        let _clock_guard = crate::functions::enter_statement_clock();
         let query = turso_graph_cypher::parse(cypher)?;
         if let Some(first) = query.clauses.first() {
             match &first.value {

@@ -11,6 +11,8 @@ mod native;
 mod stats;
 mod temporal;
 
+pub(crate) use temporal::enter_statement_clock;
+
 use turso_ast::FunctionId;
 use turso_core::native_ext::FunctionArity;
 use turso_core::{Result, Value};
@@ -70,8 +72,10 @@ pub(crate) const FUNC_CYPHER_COT: FunctionId = FunctionId(37);
 pub(crate) const FUNC_CYPHER_STR_PRED: FunctionId = FunctionId(38);
 pub(crate) const FUNC_CYPHER_IN: FunctionId = FunctionId(39);
 pub(crate) const FUNC_CYPHER_SPECIAL_FLOAT: FunctionId = FunctionId(40);
+pub(crate) const FUNC_CYPHER_MUL: FunctionId = FunctionId(41);
+pub(crate) const FUNC_CYPHER_LIMIT_INT: FunctionId = FunctionId(42);
 
-pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 40] = [
+pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 42] = [
     CypherFuncSpec {
         id: FUNC_DURATION_MAKE,
         name: "duration_make",
@@ -392,6 +396,22 @@ pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 40] = [
         strict: false,
         leakproof: false,
     },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_MUL,
+        name: "cypher_mul",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_LIMIT_INT,
+        name: "cypher_limit_int",
+        arity: FunctionArity::Exact(1),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
 ];
 
 pub(crate) fn spec_by_id(id: FunctionId) -> Option<&'static CypherFuncSpec> {
@@ -441,6 +461,8 @@ pub(crate) fn eval_function(id: FunctionId, args: &[Value]) -> Result<Value> {
         FUNC_CYPHER_STR_PRED => stats::cypher_str_pred(args),
         FUNC_CYPHER_IN => stats::cypher_in(args),
         FUNC_CYPHER_SPECIAL_FLOAT => stats::cypher_special_float(args),
+        FUNC_CYPHER_MUL => cypher_ops::cypher_mul(args),
+        FUNC_CYPHER_LIMIT_INT => cypher_ops::cypher_limit_int(args),
         other => Err(crate::error::cypher_limbo_error(
             crate::error::STATUS_INTERNAL_ERROR,
             format!("unknown graph function id {}", other.0),

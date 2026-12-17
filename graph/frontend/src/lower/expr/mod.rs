@@ -298,6 +298,47 @@ pub(crate) fn lower_expr(expr: &Expression, scope: &mut ExprScope<'_>) -> Result
             crate::lower::read::lower_query_subquery(graph, scope, query, *count)
         }
         Expression::PatternPredicate { path } => {
+            if path.steps.is_empty() {
+                return Err(Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    "InvalidArgumentType: single-node pattern cannot be used as a predicate",
+                ));
+            }
+            if let Some(var) = &path.start.variable {
+                if !scope.vars.contains_key(&var.value) {
+                    return Err(Error::cypher(
+                        crate::error::STATUS_SYNTAX_ERROR,
+                        format!(
+                            "UndefinedVariable: variable `{}` is not defined in pattern predicate",
+                            var.value
+                        ),
+                    ));
+                }
+            }
+            for (rel, node) in &path.steps {
+                if let Some(var) = &rel.variable {
+                    if !scope.vars.contains_key(&var.value) {
+                        return Err(Error::cypher(
+                            crate::error::STATUS_SYNTAX_ERROR,
+                            format!(
+                                "UndefinedVariable: variable `{}` is not defined in pattern predicate",
+                                var.value
+                            ),
+                        ));
+                    }
+                }
+                if let Some(var) = &node.variable {
+                    if !scope.vars.contains_key(&var.value) {
+                        return Err(Error::cypher(
+                            crate::error::STATUS_SYNTAX_ERROR,
+                            format!(
+                                "UndefinedVariable: variable `{}` is not defined in pattern predicate",
+                                var.value
+                            ),
+                        ));
+                    }
+                }
+            }
             let graph = scope.graph.ok_or_else(|| {
                 Error::not_supported("pattern predicate requires an active graph context")
             })?;
@@ -643,6 +684,46 @@ pub(super) fn lower_property(
                 Vec::new(),
                 None,
             );
+            let node_exists =
+                crate::lower::ast_builder::exists(crate::lower::ast_builder::select_from_one(
+                    None,
+                    crate::lower::ast_builder::one_select(
+                        false,
+                        vec![crate::lower::ast_builder::result_col(lit_int(1), None)],
+                        Some(ast::FromClause {
+                            select: crate::lower::ast_builder::table_ref(&nodes_tbl, Some("_pne")),
+                            joins: Vec::new(),
+                        }),
+                        Some(crate::lower::ast_builder::bin(
+                            qual("_pne", "id"),
+                            ast::Operator::Equals,
+                            base.clone(),
+                        )),
+                        None,
+                    ),
+                    Vec::new(),
+                    None,
+                ));
+            let edge_exists =
+                crate::lower::ast_builder::exists(crate::lower::ast_builder::select_from_one(
+                    None,
+                    crate::lower::ast_builder::one_select(
+                        false,
+                        vec![crate::lower::ast_builder::result_col(lit_int(1), None)],
+                        Some(ast::FromClause {
+                            select: crate::lower::ast_builder::table_ref(&edges_tbl, Some("_pee")),
+                            joins: Vec::new(),
+                        }),
+                        Some(crate::lower::ast_builder::bin(
+                            qual("_pee", "id"),
+                            ast::Operator::Equals,
+                            base.clone(),
+                        )),
+                        None,
+                    ),
+                    Vec::new(),
+                    None,
+                ));
             let is_int = crate::lower::ast_builder::bin(
                 fn_call("typeof", vec![base]),
                 ast::Operator::Equals,
@@ -650,16 +731,20 @@ pub(super) fn lower_property(
             );
             return Ok(Box::new(ast::Expr::Case {
                 base: None,
-                when_then_pairs: vec![(
-                    is_int,
-                    fn_call(
-                        "coalesce",
-                        vec![
-                            crate::lower::ast_builder::subquery(node_prop_sel),
-                            crate::lower::ast_builder::subquery(edge_prop_sel),
-                        ],
+                when_then_pairs: vec![
+                    (
+                        crate::lower::ast_builder::bin(
+                            is_int.clone(),
+                            ast::Operator::And,
+                            node_exists,
+                        ),
+                        crate::lower::ast_builder::subquery(node_prop_sel),
                     ),
-                )],
+                    (
+                        crate::lower::ast_builder::bin(is_int, ast::Operator::And, edge_exists),
+                        crate::lower::ast_builder::subquery(edge_prop_sel),
+                    ),
+                ],
                 else_expr: Some(fallback),
             }));
         }

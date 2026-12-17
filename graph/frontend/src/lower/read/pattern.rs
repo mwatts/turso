@@ -49,6 +49,25 @@ impl<'a> StageBuilder<'a> {
             }
         }
         if let Some(pred) = &clause.predicate {
+            if let Expression::Variable(v) = &pred.value {
+                if matches!(
+                    self.scope.vars.get(v),
+                    Some(
+                        VarBinding::OwnedNode { .. }
+                            | VarBinding::OwnedEdge { .. }
+                            | VarBinding::AdoptedNode { .. }
+                            | VarBinding::AdoptedEdge { .. }
+                            | VarBinding::Path { .. }
+                    )
+                ) {
+                    return Err(Error::cypher(
+                        crate::error::STATUS_SYNTAX_ERROR,
+                        format!(
+                            "InvalidArgumentType: variable `{v}` is a graph entity, not a boolean predicate"
+                        ),
+                    ));
+                }
+            }
             let cond = lower_expr(&pred.value, &mut self.scope)?;
             if clause.optional {
                 if let Some(last) = self.joins.last_mut() {

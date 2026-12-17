@@ -213,6 +213,9 @@ impl<'a> StageBuilder<'a> {
         let mut non_agg_exprs = Vec::new();
         let mut alias_map: HashMap<String, Box<ast::Expr>> = HashMap::new();
         let mut exported: Vec<(String, ExportedKind)> = Vec::new();
+        let mut seen_aliases = std::collections::HashSet::new();
+
+        validate_projection_aggregates(&with_proj.items)?;
 
         for (idx, item) in with_proj.items.iter().enumerate() {
             match item {
@@ -220,6 +223,7 @@ impl<'a> StageBuilder<'a> {
                     let mut names = self.scope.vars.keys().cloned().collect::<Vec<_>>();
                     names.sort();
                     for var_name in names {
+                        seen_aliases.insert(var_name.clone());
                         self.push_with_var_export(
                             &var_name,
                             &var_name,
@@ -232,7 +236,19 @@ impl<'a> StageBuilder<'a> {
                     }
                 }
                 ProjectionItem::Expression { expression, alias } => {
+                    if alias.is_none() && !matches!(expression.value, Expression::Variable(_)) {
+                        return Err(crate::error::Error::cypher(
+                            crate::error::STATUS_SYNTAX_ERROR,
+                            "NoExpressionAlias: expression in WITH must be aliased (use AS)",
+                        ));
+                    }
                     let col_alias = projection_alias(expression, alias.as_ref(), idx);
+                    if !seen_aliases.insert(col_alias.clone()) {
+                        return Err(crate::error::Error::cypher(
+                            crate::error::STATUS_SYNTAX_ERROR,
+                            format!("ColumnNameConflict: duplicate alias `{col_alias}` in WITH"),
+                        ));
+                    }
                     if let Expression::Variable(src_var) = &expression.value {
                         if matches!(
                             self.scope.vars.get(src_var),
@@ -638,6 +654,8 @@ impl<'a> StageBuilder<'a> {
         let mut alias_map: HashMap<String, Box<ast::Expr>> = HashMap::new();
         let mut exported: Vec<(String, ExportedKind)> = Vec::new();
 
+        validate_projection_aggregates(&proj.items)?;
+
         for (idx, item) in proj.items.iter().enumerate() {
             match item {
                 ProjectionItem::All(_) => {
@@ -814,16 +832,16 @@ impl<'a> StageBuilder<'a> {
 
         let limit = match (&proj.limit, &proj.skip) {
             (Some(lim), Some(skip)) => Some(ast::Limit {
-                expr: lower_expr(&lim.value, &mut self.scope)?,
-                offset: Some(lower_expr(&skip.value, &mut self.scope)?),
+                expr: lower_skip_limit_expr(&lim.value, &mut self.scope)?,
+                offset: Some(lower_skip_limit_expr(&skip.value, &mut self.scope)?),
             }),
             (Some(lim), None) => Some(ast::Limit {
-                expr: lower_expr(&lim.value, &mut self.scope)?,
+                expr: lower_skip_limit_expr(&lim.value, &mut self.scope)?,
                 offset: None,
             }),
             (None, Some(skip)) => Some(ast::Limit {
                 expr: lit_int(-1),
-                offset: Some(lower_expr(&skip.value, &mut self.scope)?),
+                offset: Some(lower_skip_limit_expr(&skip.value, &mut self.scope)?),
             }),
             (None, None) => None,
         };
@@ -835,6 +853,229 @@ impl<'a> StageBuilder<'a> {
             limit,
         ))
     }
+}
+
+fn lower_skip_limit_expr(
+    expr: &Expression,
+    scope: &mut crate::lower::expr::ExprScope<'_>,
+) -> Result<Box<ast::Expr>> {
+    let mut vars = Vec::new();
+    collect_expr_vars(expr, &mut vars);
+    if !vars.is_empty() {
+        return Err(crate::error::Error::cypher(
+            crate::error::STATUS_SYNTAX_ERROR,
+            format!(
+                "NonConstantExpression: SKIP/LIMIT cannot reference variable `{}`",
+                vars[0]
+            ),
+        ));
+    }
+    match expr {
+        Expression::Literal(turso_graph_cypher::Literal::Integer(i)) if *i < 0 => {
+            return Err(crate::error::Error::cypher(
+                crate::error::STATUS_SYNTAX_ERROR,
+                format!("NegativeIntegerArgument: SKIP/LIMIT cannot be negative ({i})"),
+            ));
+        }
+        Expression::Unary {
+            operator: turso_graph_cypher::UnaryOperator::Negate,
+            operand,
+        } => {
+            if let Expression::Literal(turso_graph_cypher::Literal::Integer(i)) = &operand.value {
+                if *i > 0 {
+                    return Err(crate::error::Error::cypher(
+                        crate::error::STATUS_SYNTAX_ERROR,
+                        format!("NegativeIntegerArgument: SKIP/LIMIT cannot be negative (-{i})"),
+                    ));
+                }
+            }
+            if matches!(
+                operand.value,
+                Expression::Literal(turso_graph_cypher::Literal::Real(_))
+            ) {
+                return Err(crate::error::Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    "InvalidArgumentType: SKIP/LIMIT requires an integer, not a float",
+                ));
+            }
+        }
+        Expression::Literal(turso_graph_cypher::Literal::Real(_))
+        | Expression::Literal(turso_graph_cypher::Literal::Text(_))
+        | Expression::Literal(turso_graph_cypher::Literal::Boolean(_)) => {
+            return Err(crate::error::Error::cypher(
+                crate::error::STATUS_SYNTAX_ERROR,
+                "InvalidArgumentType: SKIP/LIMIT requires a non-negative integer",
+            ));
+        }
+        _ => {}
+    }
+    let lowered = lower_expr(expr, scope)?;
+    if matches!(
+        expr,
+        Expression::Literal(turso_graph_cypher::Literal::Integer(i)) if *i >= 0
+    ) {
+        return Ok(lowered);
+    }
+    Ok(scope.cypher_call(
+        crate::functions::FUNC_CYPHER_LIMIT_INT,
+        "cypher_limit_int",
+        vec![lowered],
+    ))
+}
+
+fn validate_projection_aggregates(items: &[ProjectionItem]) -> Result<()> {
+    let has_star = items.iter().any(|i| matches!(i, ProjectionItem::All(_)));
+    let mut grouping_vars = std::collections::HashSet::new();
+    let mut grouping_props = std::collections::HashSet::new();
+    for item in items {
+        if let ProjectionItem::Expression { expression, .. } = item {
+            if !contains_aggregate(&expression.value) {
+                match &expression.value {
+                    Expression::Variable(v) => {
+                        grouping_vars.insert(v.as_str());
+                    }
+                    Expression::Property { entity, name } => {
+                        if let Expression::Variable(v) = &entity.value {
+                            grouping_props.insert((v.as_str(), name.value.as_str()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for item in items {
+        if let ProjectionItem::Expression { expression, .. } = item {
+            if contains_aggregate(&expression.value) {
+                check_expr_outside_aggregates(
+                    &expression.value,
+                    has_star,
+                    &grouping_vars,
+                    &grouping_props,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_agg_call(expr: &Expression) -> bool {
+    matches!(
+        expr,
+        Expression::Function { name, .. }
+            if matches!(
+                name.value.to_ascii_lowercase().as_str(),
+                "count"
+                    | "sum"
+                    | "avg"
+                    | "min"
+                    | "max"
+                    | "collect"
+                    | "stdev"
+                    | "stdevp"
+                    | "percentilecont"
+                    | "percentiledisc"
+            )
+    )
+}
+
+fn check_expr_outside_aggregates(
+    expr: &Expression,
+    has_star: bool,
+    grouping_vars: &std::collections::HashSet<&str>,
+    grouping_props: &std::collections::HashSet<(&str, &str)>,
+) -> Result<()> {
+    if is_agg_call(expr) {
+        return Ok(());
+    }
+    match expr {
+        Expression::Variable(v) => {
+            if !has_star && !grouping_vars.contains(v.as_str()) {
+                return Err(crate::error::Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    format!("AmbiguousAggregationExpression: variable `{v}` is not a grouping key"),
+                ));
+            }
+        }
+        Expression::Property { entity, name } => {
+            if let Expression::Variable(v) = &entity.value {
+                if !has_star
+                    && !grouping_vars.contains(v.as_str())
+                    && !grouping_props.contains(&(v.as_str(), name.value.as_str()))
+                {
+                    return Err(crate::error::Error::cypher(
+                        crate::error::STATUS_SYNTAX_ERROR,
+                        format!(
+                            "AmbiguousAggregationExpression: `{v}.{}` is not a grouping key",
+                            name.value
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
+            check_expr_outside_aggregates(&entity.value, has_star, grouping_vars, grouping_props)?;
+        }
+        Expression::Binary { left, right, .. } => {
+            check_expr_outside_aggregates(&left.value, has_star, grouping_vars, grouping_props)?;
+            check_expr_outside_aggregates(&right.value, has_star, grouping_vars, grouping_props)?;
+        }
+        Expression::Unary { operand, .. }
+        | Expression::HasLabels { operand, .. }
+        | Expression::Cast { operand, .. } => {
+            check_expr_outside_aggregates(&operand.value, has_star, grouping_vars, grouping_props)?;
+        }
+        Expression::Function { arguments, .. } => {
+            for arg in arguments {
+                check_expr_outside_aggregates(&arg.value, has_star, grouping_vars, grouping_props)?;
+            }
+        }
+        Expression::List(items) => {
+            for item in items {
+                check_expr_outside_aggregates(
+                    &item.value,
+                    has_star,
+                    grouping_vars,
+                    grouping_props,
+                )?;
+            }
+        }
+        Expression::Map(entries) => {
+            for (_, v) in entries {
+                check_expr_outside_aggregates(&v.value, has_star, grouping_vars, grouping_props)?;
+            }
+        }
+        Expression::Index { base, index } => {
+            check_expr_outside_aggregates(&base.value, has_star, grouping_vars, grouping_props)?;
+            check_expr_outside_aggregates(&index.value, has_star, grouping_vars, grouping_props)?;
+        }
+        Expression::Slice { base, from, to } => {
+            check_expr_outside_aggregates(&base.value, has_star, grouping_vars, grouping_props)?;
+            if let Some(f) = from {
+                check_expr_outside_aggregates(&f.value, has_star, grouping_vars, grouping_props)?;
+            }
+            if let Some(t) = to {
+                check_expr_outside_aggregates(&t.value, has_star, grouping_vars, grouping_props)?;
+            }
+        }
+        Expression::Case {
+            subject,
+            branches,
+            default,
+        } => {
+            if let Some(s) = subject {
+                check_expr_outside_aggregates(&s.value, has_star, grouping_vars, grouping_props)?;
+            }
+            for (c, t) in branches {
+                check_expr_outside_aggregates(&c.value, has_star, grouping_vars, grouping_props)?;
+                check_expr_outside_aggregates(&t.value, has_star, grouping_vars, grouping_props)?;
+            }
+            if let Some(d) = default {
+                check_expr_outside_aggregates(&d.value, has_star, grouping_vars, grouping_props)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn lift_aggs_from_json_each(

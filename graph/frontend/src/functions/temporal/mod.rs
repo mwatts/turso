@@ -4,9 +4,39 @@
 mod duration;
 mod parse;
 
-use chrono::{Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
+use std::cell::Cell;
+
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use serde_json::Value as JsonValue;
 use turso_core::{Result, Value};
+
+thread_local! {
+    static STATEMENT_CLOCK: Cell<Option<DateTime<Utc>>> = const { Cell::new(None) };
+}
+
+/// RAII guard pinning 0-arg temporal clock functions (`datetime()`, `date()`,
+/// `time()`, `localtime()`, `localdatetime()`) to one instant per query.
+pub(crate) struct StatementClockGuard {
+    prev: Option<DateTime<Utc>>,
+}
+
+impl Drop for StatementClockGuard {
+    fn drop(&mut self) {
+        STATEMENT_CLOCK.with(|cell| cell.set(self.prev));
+    }
+}
+
+pub(crate) fn enter_statement_clock() -> StatementClockGuard {
+    let now = Utc::now();
+    let prev = STATEMENT_CLOCK.with(|cell| cell.replace(Some(now)));
+    StatementClockGuard { prev }
+}
+
+fn current_statement_utc_now() -> DateTime<Utc> {
+    STATEMENT_CLOCK
+        .with(|cell| cell.get())
+        .unwrap_or_else(Utc::now)
+}
 
 use crate::error::{cypher_limbo_error, STATUS_DATA_EXCEPTION};
 
@@ -285,7 +315,7 @@ pub(super) fn temporal_now(args: &[Value]) -> Result<Value> {
         }
         _ => None,
     };
-    let now_utc = Utc::now();
+    let now_utc = current_statement_utc_now();
     let utc_secs = now_utc.timestamp();
     let sub_nanos = now_utc.timestamp_subsec_nanos();
     let (offset_secs, zone_name) = match tz_name.as_deref() {
@@ -446,7 +476,7 @@ fn shift_temporal(temporal: Temporal, dur: Dur, sign: i64) -> Result<Temporal> {
     let time_delta = chrono::Duration::seconds(secs) + chrono::Duration::nanoseconds(nanos);
     match temporal {
         Temporal::Date(date) => {
-            let shifted = add_months_days(date, months, days)?;
+            let shifted = add_months_days(date, months, days + secs / 86_400)?;
             Ok(Temporal::Date(shifted))
         }
         Temporal::LocalTime(time) => {
