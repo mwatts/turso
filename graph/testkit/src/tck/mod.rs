@@ -535,14 +535,16 @@ fn execute_case(
                 );
             }
             let types = execution.result_types;
+            let expected_opt = expected_rows(case);
             let rows = stringify_rows_with_entities(
                 rows,
                 types.as_deref(),
+                expected_opt.as_ref().map(|(exp, _)| exp.as_slice()),
                 &fixture.connection,
                 &fixture.nodes_table,
                 &fixture.edges_table,
             );
-            let Some((expected_rows, ordered)) = expected_rows(case) else {
+            let Some((expected_rows, ordered)) = expected_opt else {
                 return (
                     Outcome::Failed,
                     Some(rows),

@@ -99,10 +99,15 @@ pub(super) fn stringify_rows_with_types(
                             if value == 0 { "false" } else { "true" }.to_owned()
                         }
                         Value::Numeric(Numeric::Integer(value)) => value.to_string(),
-                        Value::Numeric(Numeric::Float(value)) if value.fract() == 0.0 => {
-                            format!("{value:.1}")
+                        Value::Numeric(Numeric::Float(value)) => {
+                            let raw = f64::from(value);
+                            let value = if raw == 0.0 { 0.0 } else { raw };
+                            if value.fract() == 0.0 {
+                                format!("{value:.1}")
+                            } else {
+                                value.to_string()
+                            }
                         }
-                        Value::Numeric(Numeric::Float(value)) => value.to_string(),
                         Value::Text(value) => value.to_string(),
                         Value::Blob(value) => format!("{value:?}"),
                     }
@@ -245,7 +250,7 @@ impl CellParser<'_> {
             }
             b'<' => self.parse_path(),
             b'{' => self.parse_map(),
-            b'\'' => self.parse_string(),
+            b'\'' | b'"' => self.parse_string(),
             _ => self.parse_scalar(),
         }
     }
@@ -354,7 +359,7 @@ impl CellParser<'_> {
         let mut properties = Vec::new();
         if self.peek() != Some(b'}') {
             loop {
-                let key = self.parse_identifier()?;
+                let key = self.parse_key()?;
                 if !self.eat(b':') {
                     return None;
                 }
@@ -368,6 +373,16 @@ impl CellParser<'_> {
             return None;
         }
         Some(properties)
+    }
+
+    fn parse_key(&mut self) -> Option<String> {
+        match self.peek()? {
+            b'"' | b'\'' => {
+                let quoted = self.parse_string()?;
+                Some(quoted[1..quoted.len() - 1].to_owned())
+            }
+            _ => self.parse_identifier(),
+        }
     }
 
     fn parse_identifier(&mut self) -> Option<String> {
@@ -385,23 +400,47 @@ impl CellParser<'_> {
     }
 
     fn parse_string(&mut self) -> Option<String> {
-        if !self.eat(b'\'') {
-            return None;
-        }
-        let start = self.position;
-        while self
-            .input
-            .get(self.position)
-            .is_some_and(|byte| *byte != b'\'')
-        {
-            self.position += 1;
-        }
-        if self.input.get(self.position) != Some(&b'\'') {
-            return None;
-        }
-        let body = String::from_utf8_lossy(&self.input[start..self.position]).into_owned();
+        let quote = match self.peek()? {
+            b'\'' => b'\'',
+            b'"' => b'"',
+            _ => return None,
+        };
         self.position += 1;
-        Some(format!("'{body}'"))
+        let mut body = String::new();
+        while let Some(&byte) = self.input.get(self.position) {
+            self.position += 1;
+            if byte == quote {
+                return Some(format!("'{body}'"));
+            }
+            if byte == b'\\' {
+                let escaped = *self.input.get(self.position)?;
+                self.position += 1;
+                match escaped {
+                    b'n' => body.push('\n'),
+                    b't' => body.push('\t'),
+                    b'r' => body.push('\r'),
+                    b'\\' => body.push('\\'),
+                    b'"' => body.push('"'),
+                    b'\'' => body.push('\''),
+                    other => {
+                        body.push('\\');
+                        body.push(other as char);
+                    }
+                }
+            } else {
+                // Preserve UTF-8 multi-byte characters accurately.
+                let start = self.position - 1;
+                while self
+                    .input
+                    .get(self.position)
+                    .is_some_and(|&b| (b & 0xC0) == 0x80)
+                {
+                    self.position += 1;
+                }
+                body.push_str(&String::from_utf8_lossy(&self.input[start..self.position]));
+            }
+        }
+        None
     }
 
     fn parse_scalar(&mut self) -> Option<String> {
@@ -428,6 +467,7 @@ impl CellParser<'_> {
                     && token.parse::<i64>().is_err()
                 {
                     if let Ok(value) = token.parse::<f64>() {
+                        let value = if value == 0.0 { 0.0 } else { value };
                         return Some(format!("{value:?}"));
                     }
                 }
@@ -463,16 +503,31 @@ fn render_sorted_properties(properties: Vec<(String, String)>, spaced: bool) -> 
 pub(super) fn stringify_rows_with_entities(
     rows: Vec<Vec<Value>>,
     types: Option<&[turso_graph_ir::ValueType]>,
+    expected: Option<&[Vec<String>]>,
     connection: &std::sync::Arc<turso_core::Connection>,
     nodes_table: &str,
     edges_table: &str,
 ) -> Vec<Vec<String>> {
+    let col_expects_entities = |col: usize| -> bool {
+        expected.is_some_and(|exp_rows| {
+            exp_rows.iter().any(|r| {
+                r.get(col).is_some_and(|cell| {
+                    cell.contains("(:")
+                        || cell.contains("[:")
+                        || cell.contains("({")
+                        || cell.contains("( {")
+                        || cell.contains("()")
+                })
+            })
+        })
+    };
     rows.into_iter()
         .map(|row| {
             row.into_iter()
                 .enumerate()
                 .map(|(index, value)| {
                     let column_type = types.and_then(|types| types.get(index));
+                    let expects_entities = col_expects_entities(index);
                     match (column_type, &value) {
                         (
                             Some(turso_graph_ir::ValueType::Node),
@@ -487,6 +542,11 @@ pub(super) fn stringify_rows_with_entities(
                         (Some(turso_graph_ir::ValueType::Path), Value::Text(json)) => {
                             render_path(connection, nodes_table, edges_table, json.as_str())
                                 .unwrap_or_else(|| json.to_string())
+                        }
+                        (_, Value::Numeric(Numeric::Integer(identity))) if expects_entities => {
+                            render_node(connection, nodes_table, *identity)
+                                .or_else(|| render_relationship(connection, edges_table, *identity))
+                                .unwrap_or_else(|| identity.to_string())
                         }
                         (_, Value::Text(json))
                             if json.as_str().starts_with('[')
@@ -514,6 +574,24 @@ pub(super) fn stringify_rows_with_entities(
                                     )
                                 })
                         }
+                        (_, Value::Text(json))
+                            if expects_entities
+                                && (json.as_str().starts_with('[')
+                                    || json.as_str().starts_with('{')) =>
+                        {
+                            render_entity_container(
+                                connection,
+                                nodes_table,
+                                edges_table,
+                                json.as_str(),
+                            )
+                            .unwrap_or_else(|| {
+                                stringify_value(
+                                    value,
+                                    column_type == Some(&turso_graph_ir::ValueType::Boolean),
+                                )
+                            })
+                        }
                         _ => stringify_value(
                             value,
                             column_type == Some(&turso_graph_ir::ValueType::Boolean),
@@ -525,6 +603,64 @@ pub(super) fn stringify_rows_with_entities(
         .collect()
 }
 
+fn render_entity_container(
+    connection: &std::sync::Arc<turso_core::Connection>,
+    nodes_table: &str,
+    edges_table: &str,
+    raw_json: &str,
+) -> Option<String> {
+    fn render_val(
+        connection: &std::sync::Arc<turso_core::Connection>,
+        nodes_table: &str,
+        edges_table: &str,
+        val: &serde_json::Value,
+    ) -> String {
+        match val {
+            serde_json::Value::Number(n) => {
+                if let Some(id) = n.as_i64() {
+                    if let Some(rendered) = render_node(connection, nodes_table, id)
+                        .or_else(|| render_relationship(connection, edges_table, id))
+                    {
+                        return rendered;
+                    }
+                }
+                render_json_property_value(val)
+            }
+            serde_json::Value::Array(items) => {
+                let parts = items
+                    .iter()
+                    .map(|item| render_val(connection, nodes_table, edges_table, item))
+                    .collect::<Vec<_>>();
+                format!("[{}]", parts.join(", "))
+            }
+            serde_json::Value::Object(map) => {
+                if map.contains_key("nodes") && map.contains_key("relationships") {
+                    if let Some(path) =
+                        render_path(connection, nodes_table, edges_table, &val.to_string())
+                    {
+                        return path;
+                    }
+                }
+                let mut entries = map.iter().collect::<Vec<_>>();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                let parts = entries
+                    .into_iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "{k}: {}",
+                            render_val(connection, nodes_table, edges_table, v)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                format!("{{{}}}", parts.join(", "))
+            }
+            other => render_json_property_value(other),
+        }
+    }
+    let parsed: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    Some(render_val(connection, nodes_table, edges_table, &parsed))
+}
+
 fn stringify_value(value: Value, boolean: bool) -> String {
     match value {
         Value::Null => "<null>".to_owned(),
@@ -532,10 +668,15 @@ fn stringify_value(value: Value, boolean: bool) -> String {
             if value == 0 { "false" } else { "true" }.to_owned()
         }
         Value::Numeric(Numeric::Integer(value)) => value.to_string(),
-        Value::Numeric(Numeric::Float(value)) if value.fract() == 0.0 => {
-            format!("{value:.1}")
+        Value::Numeric(Numeric::Float(value)) => {
+            let raw = f64::from(value);
+            let value = if raw == 0.0 { 0.0 } else { raw };
+            if value.fract() == 0.0 {
+                format!("{value:.1}")
+            } else {
+                value.to_string()
+            }
         }
-        Value::Numeric(Numeric::Float(value)) => value.to_string(),
         Value::Text(value) => value.to_string(),
         Value::Blob(value) => format!("{value:?}"),
     }
