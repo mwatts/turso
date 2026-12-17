@@ -9,9 +9,10 @@ mod ast;
 mod parser;
 
 pub use ast::{
-    BinaryOperator, CallClause, Clause, ColumnDecl, CreateClause, DeleteClause, Direction,
-    Expression, ForeachClause, GraphDdl, Literal, MapProjectionItem, MatchClause, MergeClause,
-    NodeDecl, NodePattern, PathPattern, Pattern, PatternElement, ProjectionClause, ProjectionItem,
+    BinaryOperator, CallClause, Clause, ColumnDecl, ConstraintKind, CreateClause,
+    CreateConstraintClause, DeleteClause, Direction, DropConstraintClause, Expression,
+    ForeachClause, GraphDdl, Literal, MapProjectionItem, MatchClause, MergeClause, NodeDecl,
+    NodePattern, PathPattern, Pattern, PatternElement, ProjectionClause, ProjectionItem,
     PropertyTarget, QuantifierKind, Query, RelationDecl, RelationshipPattern, RelationshipRange,
     RemoveClause, RemoveItem, RoleArgument, RoleDecl, RolePattern, SetClause, SetItem,
     ShortestPathKind, SortItem, Span, Spanned, UnaryOperator, UnionBranch, UnwindClause, YieldItem,

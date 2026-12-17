@@ -31,6 +31,7 @@ pub(super) fn validate_delete_expr(expr: &Expression, known_vars: &HashSet<Strin
         | Expression::Unary { .. }
         | Expression::Map(_)
         | Expression::PatternSubquery { .. }
+        | Expression::QuerySubquery { .. }
         | Expression::PatternPredicate { .. } => Err(Error::cypher(
             "42001",
             "InvalidArgumentType: DELETE expects a node, relationship, or path",

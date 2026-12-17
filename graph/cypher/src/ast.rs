@@ -53,6 +53,31 @@ pub enum Clause {
     Call(CallClause),
     /// `CALL { ... }` scoped subquery whose RETURN feeds the outer scope.
     CallSubquery(Box<Query>),
+    CreateConstraint(CreateConstraintClause),
+    DropConstraint(DropConstraintClause),
+    ShowConstraints,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConstraintKind {
+    Unique,
+    NotNull,
+    NodeKey,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateConstraintClause {
+    pub name: Option<Spanned<String>>,
+    pub if_not_exists: bool,
+    pub label: Spanned<String>,
+    pub properties: Vec<Spanned<String>>,
+    pub kind: ConstraintKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropConstraintClause {
+    pub name: Spanned<String>,
+    pub if_exists: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -422,6 +447,10 @@ pub enum Expression {
         count: bool,
         paths: Pattern,
         predicate: Option<Box<Spanned<Expression>>>,
+    },
+    QuerySubquery {
+        count: bool,
+        query: Box<Query>,
     },
     PatternPredicate {
         path: Box<PathPattern>,

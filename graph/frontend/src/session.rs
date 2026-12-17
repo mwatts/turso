@@ -409,6 +409,37 @@ impl GraphConnection {
         params: &Parameters,
     ) -> Result<QueryResult> {
         let query = turso_graph_cypher::parse(cypher)?;
+        if let Some(first) = query.clauses.first() {
+            match &first.value {
+                turso_graph_cypher::Clause::CreateConstraint(cc) => {
+                    self.exec_create_constraint_clause(graph_name, cc)?;
+                    return Ok(QueryResult {
+                        rows: Vec::new(),
+                        result_types: Vec::new(),
+                    });
+                }
+                turso_graph_cypher::Clause::DropConstraint(dc) => {
+                    self.exec_drop_constraint_clause(graph_name, dc)?;
+                    return Ok(QueryResult {
+                        rows: Vec::new(),
+                        result_types: Vec::new(),
+                    });
+                }
+                turso_graph_cypher::Clause::ShowConstraints => {
+                    let list = self.constraints(graph_name)?;
+                    let rows = list
+                        .into_iter()
+                        .filter(|c| !c.constraint.name().contains("__nn_"))
+                        .map(|c| vec![Value::build_text(c.constraint.name().to_owned())])
+                        .collect();
+                    return Ok(QueryResult {
+                        rows,
+                        result_types: vec![turso_graph_ir::ValueType::Text],
+                    });
+                }
+                _ => {}
+            }
+        }
         let state = self.schema_state()?;
         let graph = state
             .graph_by_name(graph_name)
@@ -586,6 +617,140 @@ impl GraphConnection {
         if !self.host.allows_catalog_writes() {
             return Err(Error::catalog(format!(
                 "`{operation}` is not available in zero-DDL `AttachEphemeral` mode"
+            )));
+        }
+        Ok(())
+    }
+
+    fn exec_create_constraint_clause(
+        &self,
+        graph_name: &str,
+        cc: &turso_graph_cypher::CreateConstraintClause,
+    ) -> Result<()> {
+        let label = cc.label.value.clone();
+        let props: Vec<String> = cc.properties.iter().map(|p| p.value.clone()).collect();
+        let name = cc
+            .name
+            .as_ref()
+            .map(|n| n.value.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "c_{}_{}",
+                    label.to_ascii_lowercase(),
+                    props.join("_").to_ascii_lowercase()
+                )
+            });
+        let existing = self.constraints(graph_name)?;
+        if existing
+            .iter()
+            .any(|c| c.constraint.name().eq_ignore_ascii_case(&name))
+        {
+            if cc.if_not_exists {
+                return Ok(());
+            }
+            return Err(Error::cypher(
+                crate::error::STATUS_CONSTRAINT_VIOLATION,
+                format!("constraint `{name}` already exists"),
+            ));
+        }
+        match cc.kind {
+            turso_graph_cypher::ConstraintKind::Unique => {
+                self.add_constraint(
+                    graph_name,
+                    GraphConstraint::NodePropertyUnique {
+                        name,
+                        label: Some(label),
+                        properties: props,
+                    },
+                )?;
+            }
+            turso_graph_cypher::ConstraintKind::NotNull => {
+                let Some(first_prop) = props.first() else {
+                    return Err(Error::catalog(
+                        "NOT NULL constraint requires at least one property",
+                    ));
+                };
+                self.add_constraint(
+                    graph_name,
+                    GraphConstraint::NodePropertyRequired {
+                        name: name.clone(),
+                        label: label.clone(),
+                        property: first_prop.clone(),
+                    },
+                )?;
+                for prop in props.iter().skip(1) {
+                    self.add_constraint(
+                        graph_name,
+                        GraphConstraint::NodePropertyRequired {
+                            name: format!("{name}__nn_{prop}"),
+                            label: label.clone(),
+                            property: prop.clone(),
+                        },
+                    )?;
+                }
+            }
+            turso_graph_cypher::ConstraintKind::NodeKey => {
+                let mut added_nn: Vec<String> = Vec::new();
+                for prop in &props {
+                    let nn_name = format!("{name}__nn_{prop}");
+                    if let Err(err) = self.add_constraint(
+                        graph_name,
+                        GraphConstraint::NodePropertyRequired {
+                            name: nn_name.clone(),
+                            label: label.clone(),
+                            property: prop.clone(),
+                        },
+                    ) {
+                        for cleanup in &added_nn {
+                            let _ = self.drop_constraint(graph_name, cleanup);
+                        }
+                        return Err(err);
+                    }
+                    added_nn.push(nn_name);
+                }
+                if let Err(err) = self.add_constraint(
+                    graph_name,
+                    GraphConstraint::NodePropertyUnique {
+                        name,
+                        label: Some(label),
+                        properties: props,
+                    },
+                ) {
+                    for cleanup in &added_nn {
+                        let _ = self.drop_constraint(graph_name, cleanup);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_drop_constraint_clause(
+        &self,
+        graph_name: &str,
+        dc: &turso_graph_cypher::DropConstraintClause,
+    ) -> Result<()> {
+        let name = &dc.name.value;
+        let dropped = self.drop_constraint(graph_name, name)?;
+        let prefix = format!("{}__nn_", name.to_ascii_lowercase());
+        let companions = self
+            .constraints(graph_name)?
+            .into_iter()
+            .filter(|c| {
+                c.constraint
+                    .name()
+                    .to_ascii_lowercase()
+                    .starts_with(&prefix)
+            })
+            .map(|c| c.constraint.name().to_owned())
+            .collect::<Vec<_>>();
+        for comp in companions {
+            let _ = self.drop_constraint(graph_name, &comp)?;
+        }
+        if !dropped && !dc.if_exists {
+            return Err(Error::catalog(format!(
+                "constraint `{name}` does not exist"
             )));
         }
         Ok(())

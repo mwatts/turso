@@ -138,6 +138,7 @@ pub(crate) fn uses_shortest_path(query: &Query) -> bool {
                     matches!(el, turso_graph_cypher::PatternElement::Path(p) if p.shortest_path.is_some())
                 }) || predicate.as_deref().is_some_and(|e| expr_uses(&e.value))
             }
+            E::QuerySubquery { query, .. } => uses_shortest_path(query),
             _ => false,
         }
     }

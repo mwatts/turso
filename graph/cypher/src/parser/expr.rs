@@ -207,15 +207,23 @@ fn walk_pattern_subquery(pair: Pair<'_, Rule>) -> Result<Expression, ParseError>
     let mut count = false;
     let mut paths = None;
     let mut predicate = None;
+    let mut query = None;
     for child in pair.into_inner() {
         match child.as_rule() {
             Rule::subquery_kind => {
                 count = child.as_str().eq_ignore_ascii_case("count");
             }
+            Rule::subquery_body => query = Some(super::walk_query(child)?),
             Rule::pattern => paths = Some(walk_pattern(child)?),
             Rule::where_clause => predicate = Some(Box::new(walk_where(child)?)),
             _ => {}
         }
+    }
+    if let Some(query) = query {
+        return Ok(Expression::QuerySubquery {
+            count,
+            query: Box::new(query),
+        });
     }
     Ok(Expression::PatternSubquery {
         count,

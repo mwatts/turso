@@ -7,8 +7,8 @@ use turso_graph_cypher::{Expression, ProjectionClause, ProjectionItem, Query, Sp
 
 use crate::error::Result;
 use crate::lower::ast_builder::{
-    and_all, cte, lateral_subquery, lit_int, name, one_select, qual, result_col, select_from_one,
-    sorted_col, table_call, table_ref,
+    and_all, cte, fn_call, lateral_subquery, lit_int, lit_null, name, one_select, qual, result_col,
+    select_from_one, sorted_col, table_call, table_ref,
 };
 use crate::lower::expr::{contains_aggregate, infer_expr_type, lower_expr, VarBinding};
 
@@ -250,6 +250,27 @@ impl<'a> StageBuilder<'a> {
                             continue;
                         }
                     }
+                    if let Expression::Function {
+                        name: fn_name,
+                        arguments,
+                        ..
+                    } = &expression.value
+                    {
+                        if fn_name.value.eq_ignore_ascii_case("coalesce")
+                            && !arguments.is_empty()
+                            && self.try_export_coalesced_owned_node(
+                                arguments,
+                                &col_alias,
+                                &mut columns,
+                                &mut col_names,
+                                &mut non_agg_exprs,
+                                &mut alias_map,
+                                &mut exported,
+                            )
+                        {
+                            continue;
+                        }
+                    }
                     let lowered = lower_expr(&expression.value, &mut self.scope)?;
                     if contains_aggregate(&expression.value) {
                         has_agg = true;
@@ -287,11 +308,20 @@ impl<'a> StageBuilder<'a> {
 
         let cte_select =
             self.build_projection_select(with_proj, columns, has_agg, non_agg_exprs, &alias_map)?;
-        let cte_name = self.fresh_alias("w");
-        let col_refs = col_names.iter().map(String::as_str).collect::<Vec<_>>();
-        self.ctes.push(cte(&cte_name, &col_refs, cte_select));
-
         let next_alias = self.fresh_alias("ws");
+        let next_base = if self.inline_with {
+            Box::new(ast::SelectTable::Select {
+                select: cte_select,
+                alias: Some(ast::As::As(name(&next_alias))),
+                lateral: false,
+            })
+        } else {
+            let cte_name = self.fresh_alias("w");
+            let col_refs = col_names.iter().map(String::as_str).collect::<Vec<_>>();
+            self.ctes.push(cte(&cte_name, &col_refs, cte_select));
+            table_ref(&cte_name, Some(&next_alias))
+        };
+
         self.scope.vars.clear();
         for (var_name, kind) in exported {
             let binding = match kind {
@@ -325,7 +355,7 @@ impl<'a> StageBuilder<'a> {
             };
             self.scope.vars.insert(var_name, binding);
         }
-        self.base = Some(table_ref(&cte_name, Some(&next_alias)));
+        self.base = Some(next_base);
         if let Some(pred) = &with_proj.predicate {
             for (var_name, hidden_col) in &pred_carry {
                 self.scope.vars.insert(
@@ -342,6 +372,86 @@ impl<'a> StageBuilder<'a> {
             self.predicates.push(cond);
         }
         Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal CTE projection helper")]
+    #[expect(clippy::vec_box, reason = "turso_ast stores expressions boxed")]
+    fn try_export_coalesced_owned_node(
+        &self,
+        arguments: &[Spanned<Expression>],
+        col_alias: &str,
+        columns: &mut Vec<ast::ResultColumn>,
+        col_names: &mut Vec<String>,
+        non_agg_exprs: &mut Vec<Box<ast::Expr>>,
+        alias_map: &mut HashMap<String, Box<ast::Expr>>,
+        exported: &mut Vec<(String, ExportedKind)>,
+    ) -> bool {
+        let mut id_args = Vec::with_capacity(arguments.len());
+        let mut labels_args = Vec::with_capacity(arguments.len());
+        let mut props_args = Vec::with_capacity(arguments.len());
+        let mut labels_table: Option<String> = None;
+        for arg in arguments {
+            match &arg.value {
+                Expression::Literal(turso_graph_cypher::Literal::Null) => {
+                    id_args.push(lit_null());
+                    labels_args.push(lit_null());
+                    props_args.push(lit_null());
+                }
+                Expression::Variable(v) => match self.scope.vars.get(v) {
+                    Some(VarBinding::OwnedNode {
+                        alias,
+                        id_col,
+                        labels_col,
+                        props_col,
+                        labels_table: lt,
+                    }) => {
+                        id_args.push(qual(alias, id_col));
+                        labels_args.push(qual(alias, labels_col));
+                        props_args.push(qual(alias, props_col));
+                        labels_table.get_or_insert_with(|| lt.clone());
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        let Some(labels_table) = labels_table else {
+            return false;
+        };
+        let id_expr = if id_args.len() == 1 {
+            id_args.remove(0)
+        } else {
+            fn_call("coalesce", id_args)
+        };
+        let labels_expr = if labels_args.len() == 1 {
+            labels_args.remove(0)
+        } else {
+            fn_call("coalesce", labels_args)
+        };
+        let props_expr = if props_args.len() == 1 {
+            props_args.remove(0)
+        } else {
+            fn_call("coalesce", props_args)
+        };
+        let labels_alias = format!("_n_{col_alias}_labels");
+        let props_alias = format!("_n_{col_alias}_props");
+        non_agg_exprs.push(id_expr.clone());
+        alias_map.insert(col_alias.to_owned(), id_expr.clone());
+        columns.push(result_col(id_expr, Some(col_alias)));
+        col_names.push(col_alias.to_owned());
+        columns.push(result_col(labels_expr, Some(&labels_alias)));
+        col_names.push(labels_alias.clone());
+        columns.push(result_col(props_expr, Some(&props_alias)));
+        col_names.push(props_alias.clone());
+        exported.push((
+            col_alias.to_owned(),
+            ExportedKind::OwnedNode {
+                labels_col: labels_alias,
+                props_col: props_alias,
+                labels_table,
+            },
+        ));
+        true
     }
 
     #[expect(clippy::too_many_arguments, reason = "internal CTE projection helper")]

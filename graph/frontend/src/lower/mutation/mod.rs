@@ -172,6 +172,81 @@ fn exec_clause(
                 exec_delete(conn, graph, graph_id, d, binding, params)?;
             }
         }
+        Clause::Call(call) => {
+            let span = call.name.span;
+            let mut next_rows = Vec::new();
+            let yield_names: Vec<String> = if call.yields.is_empty() {
+                let short = call
+                    .name
+                    .value
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&call.name.value);
+                vec![short.to_owned()]
+            } else {
+                call.yields
+                    .iter()
+                    .map(|y| {
+                        y.alias
+                            .as_ref()
+                            .map(|a| a.value.clone())
+                            .unwrap_or_else(|| y.name.value.clone())
+                    })
+                    .collect()
+            };
+            for yn in &yield_names {
+                known_vars.insert(yn.clone());
+            }
+            let ret_items = yield_names
+                .iter()
+                .map(|yn| turso_graph_cypher::ProjectionItem::Expression {
+                    expression: turso_graph_cypher::Spanned::new(
+                        Expression::Variable(yn.clone()),
+                        span,
+                    ),
+                    alias: Some(turso_graph_cypher::Spanned::new(yn.clone(), span)),
+                })
+                .collect();
+            let call_with_yield = if call.yields.is_empty() && !call.yield_all {
+                let mut cloned = call.clone();
+                cloned.yield_all = true;
+                cloned
+            } else {
+                call.clone()
+            };
+            let synth = Query {
+                clauses: vec![
+                    turso_graph_cypher::Spanned::new(Clause::Call(call_with_yield), span),
+                    turso_graph_cypher::Spanned::new(
+                        Clause::Return(ProjectionClause {
+                            distinct: false,
+                            items: ret_items,
+                            predicate: None,
+                            order_by: Vec::new(),
+                            skip: None,
+                            limit: None,
+                        }),
+                        span,
+                    ),
+                ],
+                unions: Vec::new(),
+                span,
+            };
+            let compiled = crate::lower::read::lower_query(graph, &synth, options)?;
+            let mut stmt = conn.prepare_ast_stmt(turso_ast::Stmt::Select(compiled.select))?;
+            bind_query_params(&mut stmt, &compiled.param_order, params)?;
+            let call_rows = stmt.run_collect_rows()?;
+            for binding in rows.iter() {
+                for crow in &call_rows {
+                    let mut merged = binding.clone();
+                    for (yn, val) in yield_names.iter().zip(crow.iter()) {
+                        merged.insert(yn.clone(), BoundValue::Scalar(val.clone()));
+                    }
+                    next_rows.push(merged);
+                }
+            }
+            *rows = next_rows;
+        }
         Clause::Foreach(fe) => {
             for binding in rows.iter() {
                 exec_foreach(

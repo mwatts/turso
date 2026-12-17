@@ -519,7 +519,6 @@ fn is_infrastructure_error(message: &str) -> bool {
         || first_line.contains("row-level security")
         || (first_line.starts_with("graph") && first_line.contains("does not exist"))
         || first_line.starts_with("duplicate key value violates unique constraint")
-        || first_line.starts_with("could not find rte")
         || first_line.contains("is only for internal use")
 }
 

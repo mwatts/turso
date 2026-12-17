@@ -19,7 +19,8 @@ use std::collections::HashMap;
 
 use turso_ast as ast;
 use turso_graph_cypher::{
-    Clause, Expression, PathPattern, Pattern, PatternElement, ProjectionItem, Query, Spanned,
+    Clause, Expression, PathPattern, Pattern, PatternElement, ProjectionClause, ProjectionItem,
+    Query, Spanned,
 };
 
 use crate::error::{Error, Result};
@@ -128,6 +129,7 @@ pub(crate) fn lower_pattern_subquery(
         predicates: Vec::new(),
         ctes: &mut sub_ctes,
         recursive: &mut sub_recursive,
+        inline_with: true,
     };
 
     let result = (|| -> Result<ast::Select> {
@@ -186,6 +188,142 @@ pub(crate) fn lower_pattern_subquery(
         Ok(subquery(sel))
     } else {
         Ok(exists(sel))
+    }
+}
+
+/// Lowers a full correlated `EXISTS { <query> }` or `COUNT { <query> }`
+/// subquery against the active outer `ExprScope`.
+pub(crate) fn lower_query_subquery(
+    graph: &RegisteredGraph,
+    outer_scope: &mut ExprScope<'_>,
+    query: &Query,
+    count: bool,
+) -> Result<Box<ast::Expr>> {
+    let has_return = |clauses: &[Spanned<Clause>]| -> bool {
+        clauses
+            .last()
+            .is_some_and(|c| matches!(c.value, Clause::Return(_)))
+    };
+    if !query.unions.is_empty() {
+        let first_has_ret = has_return(&query.clauses);
+        if query
+            .unions
+            .iter()
+            .any(|b| has_return(&b.clauses) != first_has_ret)
+        {
+            return Err(Error::cypher(
+                crate::error::STATUS_SYNTAX_ERROR,
+                "All subqueries in a UNION must either all include RETURN or all omit RETURN",
+            ));
+        }
+    }
+    let ensure_return = |clauses: &[Spanned<Clause>]| -> Vec<Spanned<Clause>> {
+        if has_return(clauses) {
+            clauses.to_vec()
+        } else {
+            let mut out = clauses.to_vec();
+            let sp = query.span;
+            out.push(Spanned::new(
+                Clause::Return(ProjectionClause {
+                    distinct: false,
+                    items: vec![ProjectionItem::Expression {
+                        expression: Spanned::new(
+                            Expression::Literal(turso_graph_cypher::Literal::Integer(1)),
+                            sp,
+                        ),
+                        alias: Some(Spanned::new("_ok".to_owned(), sp)),
+                    }],
+                    predicate: None,
+                    order_by: Vec::new(),
+                    skip: None,
+                    limit: None,
+                }),
+                sp,
+            ));
+            out
+        }
+    };
+
+    let mut sub_ctes = Vec::new();
+    let mut sub_recursive = false;
+    let outer_vars = outer_scope.vars.clone();
+    let first_clauses = ensure_return(&query.clauses);
+    let (first, _, _) = lower_branch_with_vars(
+        graph,
+        &first_clauses,
+        outer_scope.options.clone(),
+        &mut sub_ctes,
+        &mut sub_recursive,
+        &mut outer_scope.alias_seq,
+        &mut outer_scope.params,
+        &mut outer_scope.param_order,
+        Some(outer_vars.clone()),
+        false,
+    )?;
+
+    let mut compounds = Vec::with_capacity(query.unions.len());
+    for branch in &query.unions {
+        let branch_clauses = ensure_return(&branch.clauses);
+        let (sel, _, _) = lower_branch_with_vars(
+            graph,
+            &branch_clauses,
+            outer_scope.options.clone(),
+            &mut sub_ctes,
+            &mut sub_recursive,
+            &mut outer_scope.alias_seq,
+            &mut outer_scope.params,
+            &mut outer_scope.param_order,
+            Some(outer_vars.clone()),
+            false,
+        )?;
+        compounds.push(ast::CompoundSelect {
+            operator: if branch.all {
+                ast::CompoundOperator::UnionAll
+            } else {
+                ast::CompoundOperator::Union
+            },
+            select: sel.body.select,
+        });
+    }
+
+    let with = (!sub_ctes.is_empty()).then_some(ast::With {
+        recursive: sub_recursive,
+        ctes: sub_ctes,
+    });
+    let inner_select = ast::Select {
+        with,
+        body: ast::SelectBody {
+            select: first.body.select,
+            compounds,
+        },
+        order_by: first.order_by,
+        limit: first.limit,
+    };
+
+    if count {
+        let cnt_alias = outer_scope.fresh_alias("cnt");
+        let count_sel = select_from_one(
+            None,
+            one_select(
+                false,
+                vec![result_col(fn_call_star("count"), None)],
+                Some(ast::FromClause {
+                    select: Box::new(ast::SelectTable::Select {
+                        select: inner_select,
+                        alias: Some(ast::As::As(name(&cnt_alias))),
+                        lateral: false,
+                    }),
+                    joins: Vec::new(),
+                }),
+                None,
+                None,
+            ),
+            Vec::new(),
+            None,
+        );
+        Ok(subquery(count_sel))
+    } else {
+        Ok(exists(inner_select))
     }
 }
 
@@ -289,6 +427,7 @@ pub(super) struct StageBuilder<'a> {
     pub(super) predicates: Vec<Box<ast::Expr>>,
     pub(super) ctes: &'a mut Vec<ast::CommonTableExpr>,
     pub(super) recursive: &'a mut bool,
+    pub(super) inline_with: bool,
 }
 
 impl<'a> StageBuilder<'a> {
@@ -313,6 +452,7 @@ impl<'a> StageBuilder<'a> {
             predicates: Vec::new(),
             ctes,
             recursive,
+            inline_with: false,
         }
     }
 
@@ -475,6 +615,7 @@ pub(super) fn lower_branch_with_vars(
         std::mem::take(shared_param_order),
     );
     let is_correlated_subquery = initial_vars.is_some();
+    stage.inline_with = is_correlated_subquery;
     if let Some(vars) = initial_vars {
         stage.scope.vars = vars;
     }

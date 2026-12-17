@@ -231,21 +231,96 @@ pub(super) fn match_binding_rows(
         skip: None,
         limit: None,
     };
-    let synthetic_query = Query {
-        clauses: vec![
-            Spanned::new(Clause::Match(clause.clone()), clause.paths.span),
-            Spanned::new(Clause::Return(synthetic_return), clause.paths.span),
-        ],
-        unions: Vec::new(),
-        span: clause.paths.span,
+    let scalar_vars: Vec<String> = incoming
+        .first()
+        .map(|b| {
+            let mut vars: Vec<String> = b
+                .iter()
+                .filter_map(|(k, v)| {
+                    if matches!(v, BoundValue::Scalar(_))
+                        && !target_vars.iter().any(|(tv, _)| tv == k)
+                    {
+                        Some(k.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            vars.sort();
+            vars
+        })
+        .unwrap_or_default();
+
+    let run_match_query =
+        |base_opt: Option<&HashMap<String, BoundValue>>| -> Result<Vec<Vec<Value>>> {
+            let mut clauses = Vec::with_capacity(3);
+            if let Some(base) = base_opt {
+                let with_items: Vec<turso_graph_cypher::ProjectionItem> = scalar_vars
+                    .iter()
+                    .filter_map(|v| {
+                        if let Some(BoundValue::Scalar(val)) = base.get(v) {
+                            Some(turso_graph_cypher::ProjectionItem::Expression {
+                                expression: Spanned::new(
+                                    core_value_to_cypher_expr(val),
+                                    clause.paths.span,
+                                ),
+                                alias: Some(Spanned::new(v.clone(), clause.paths.span)),
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !with_items.is_empty() {
+                    clauses.push(Spanned::new(
+                        Clause::With(ProjectionClause {
+                            distinct: false,
+                            items: with_items,
+                            predicate: None,
+                            order_by: Vec::new(),
+                            skip: None,
+                            limit: None,
+                        }),
+                        clause.paths.span,
+                    ));
+                }
+            }
+            clauses.push(Spanned::new(
+                Clause::Match(clause.clone()),
+                clause.paths.span,
+            ));
+            clauses.push(Spanned::new(
+                Clause::Return(synthetic_return.clone()),
+                clause.paths.span,
+            ));
+            let synthetic_query = Query {
+                clauses,
+                unions: Vec::new(),
+                span: clause.paths.span,
+            };
+            let compiled =
+                crate::lower::read::lower_query(graph, &synthetic_query, options.clone())?;
+            let mut stmt = conn.prepare_ast_stmt(ast::Stmt::Select(compiled.select))?;
+            bind_query_params(&mut stmt, &compiled.param_order, params)?;
+            Ok(stmt.run_collect_rows()?)
+        };
+
+    let shared_rows = if scalar_vars.is_empty() {
+        Some(run_match_query(None)?)
+    } else {
+        None
     };
-    let compiled = crate::lower::read::lower_query(graph, &synthetic_query, options)?;
-    let mut stmt = conn.prepare_ast_stmt(ast::Stmt::Select(compiled.select))?;
-    bind_query_params(&mut stmt, &compiled.param_order, params)?;
-    let matched_rows = stmt.run_collect_rows()?;
 
     let mut out = Vec::new();
     for base in incoming {
+        let per_row;
+        let matched_rows = match &shared_rows {
+            Some(rows) => rows,
+            None => {
+                per_row = run_match_query(Some(base))?;
+                &per_row
+            }
+        };
         if target_vars.is_empty() {
             if !matched_rows.is_empty() || clause.optional {
                 out.push(base.clone());
@@ -253,7 +328,7 @@ pub(super) fn match_binding_rows(
             continue;
         }
         let mut matched_any = false;
-        for row in &matched_rows {
+        for row in matched_rows {
             let mut merged = base.clone();
             let mut compatible = true;
             for ((var_name, kind), value) in target_vars.iter().zip(row.iter()) {

@@ -3,10 +3,10 @@
 use pest::iterators::Pair;
 
 use crate::{
-    CallClause, Clause, CreateClause, DeleteClause, Expression, ForeachClause, MatchClause,
-    MergeClause, PatternElement, ProjectionClause, ProjectionItem, PropertyTarget, Query,
-    RemoveClause, RemoveItem, SetClause, SetItem, SortItem, Span, Spanned, UnionBranch,
-    UnwindClause, YieldItem,
+    CallClause, Clause, ConstraintKind, CreateClause, CreateConstraintClause, DeleteClause,
+    DropConstraintClause, Expression, ForeachClause, MatchClause, MergeClause, PatternElement,
+    ProjectionClause, ProjectionItem, PropertyTarget, Query, RemoveClause, RemoveItem, SetClause,
+    SetItem, SortItem, Span, Spanned, UnionBranch, UnwindClause, YieldItem,
 };
 
 use super::expr::walk_expression;
@@ -20,6 +20,9 @@ pub(super) fn walk_clause(pair: Pair<'_, Rule>) -> Result<Spanned<Clause>, Parse
     let span = pair_span(&pair);
     let clause = match pair.as_rule() {
         Rule::match_clause => Clause::Match(walk_match(pair)?),
+        Rule::create_constraint_clause => Clause::CreateConstraint(walk_create_constraint(pair)?),
+        Rule::drop_constraint_clause => Clause::DropConstraint(walk_drop_constraint(pair)?),
+        Rule::show_constraints_clause => Clause::ShowConstraints,
         Rule::create_clause => Clause::Create(walk_create(pair)?),
         Rule::merge_clause => Clause::Merge(walk_merge(pair)?),
         Rule::set_clause => Clause::Set(walk_set(pair)?),
@@ -532,4 +535,79 @@ pub(super) fn walk_where(pair: Pair<'_, Rule>) -> Result<Spanned<Expression>, Pa
         .find(|item| item.as_rule() == Rule::expression)
         .ok_or_else(|| ParseError::at(span, "WHERE has no expression"))?;
     walk_expression(expression)
+}
+
+fn walk_create_constraint(pair: Pair<'_, Rule>) -> Result<CreateConstraintClause, ParseError> {
+    let span = pair_span(&pair);
+    let mut alias_ids = Vec::new();
+    let mut if_not_exists = false;
+    let mut properties = Vec::new();
+    let mut kind = ConstraintKind::Unique;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::alias_identifier => alias_ids.push(walk_identifier(child)),
+            Rule::if_not_exists_kw => if_not_exists = true,
+            Rule::constraint_target => {
+                for prop_pair in child.into_inner() {
+                    if prop_pair.as_rule() == Rule::constraint_prop {
+                        let mut parts = prop_pair.into_inner();
+                        let _var = parts.next();
+                        if let Some(prop) = parts.next() {
+                            properties.push(walk_identifier(prop));
+                        }
+                    }
+                }
+            }
+            Rule::constraint_kind => {
+                let txt = child.as_str().to_ascii_lowercase();
+                kind = if txt.contains("key") {
+                    ConstraintKind::NodeKey
+                } else if txt.contains("null") {
+                    ConstraintKind::NotNull
+                } else {
+                    ConstraintKind::Unique
+                };
+            }
+            _ => {}
+        }
+    }
+    // `alias_ids` contains `[name?, var, label]` (2 or 3 entries).
+    let (name, label) = match alias_ids.len() {
+        3 => (Some(alias_ids[0].clone()), alias_ids[2].clone()),
+        2 => (None, alias_ids[1].clone()),
+        _ => {
+            return Err(ParseError::at(
+                span,
+                "CREATE CONSTRAINT requires FOR (var:Label)",
+            ));
+        }
+    };
+    if properties.is_empty() {
+        return Err(ParseError::at(
+            span,
+            "CREATE CONSTRAINT requires at least one property",
+        ));
+    }
+    Ok(CreateConstraintClause {
+        name,
+        if_not_exists,
+        label,
+        properties,
+        kind,
+    })
+}
+
+fn walk_drop_constraint(pair: Pair<'_, Rule>) -> Result<DropConstraintClause, ParseError> {
+    let span = pair_span(&pair);
+    let mut name = None;
+    let mut if_exists = false;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::alias_identifier => name = Some(walk_identifier(child)),
+            Rule::if_exists_kw => if_exists = true,
+            _ => {}
+        }
+    }
+    let name = name.ok_or_else(|| ParseError::at(span, "DROP CONSTRAINT requires a name"))?;
+    Ok(DropConstraintClause { name, if_exists })
 }

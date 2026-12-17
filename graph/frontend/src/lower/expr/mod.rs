@@ -15,8 +15,8 @@ use turso_graph_cypher::{
 use crate::error::{Error, Result};
 use crate::functions::{FUNC_CYPHER_PROP_GET, FUNC_CYPHER_SPECIAL_FLOAT};
 use crate::lower::ast_builder::{
-    bin, fn_call, id, is_not_null, is_null, json_path_literal, lit_bool, lit_int, lit_null,
-    lit_real, lit_text, param_named, qual, unary,
+    bin, fn_call, is_not_null, is_null, json_path_literal, lit_bool, lit_int, lit_null, lit_real,
+    lit_text, param_named, qual, unary,
 };
 use crate::lower::LowerOptions;
 use crate::schema_state::RegisteredGraph;
@@ -291,6 +291,12 @@ pub(crate) fn lower_expr(expr: &Expression, scope: &mut ExprScope<'_>) -> Result
                 *count,
             )
         }
+        Expression::QuerySubquery { count, query } => {
+            let graph = scope.graph.ok_or_else(|| {
+                Error::not_supported("query subquery requires an active graph context")
+            })?;
+            crate::lower::read::lower_query_subquery(graph, scope, query, *count)
+        }
         Expression::PatternPredicate { path } => {
             let graph = scope.graph.ok_or_else(|| {
                 Error::not_supported("pattern predicate requires an active graph context")
@@ -339,8 +345,10 @@ pub(crate) fn infer_expr_type(
         | Expression::HasLabels { .. }
         | Expression::Quantifier { .. }
         | Expression::PatternPredicate { .. } => turso_graph_ir::ValueType::Boolean,
-        Expression::PatternSubquery { count: false, .. } => turso_graph_ir::ValueType::Boolean,
-        Expression::PatternSubquery { count: true, .. } => turso_graph_ir::ValueType::Integer,
+        Expression::PatternSubquery { count: false, .. }
+        | Expression::QuerySubquery { count: false, .. } => turso_graph_ir::ValueType::Boolean,
+        Expression::PatternSubquery { count: true, .. }
+        | Expression::QuerySubquery { count: true, .. } => turso_graph_ir::ValueType::Integer,
         Expression::Unary {
             operator: UnaryOperator::Not | UnaryOperator::IsNull | UnaryOperator::IsNotNull,
             ..
@@ -543,7 +551,10 @@ pub(super) fn lower_variable(var: &str, scope: &ExprScope<'_>) -> Result<Box<ast
                     vec![lit_text("inf")],
                 ))
             } else {
-                Ok(id(var))
+                Err(Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    format!("UndefinedVariable: variable `{var}` is not defined"),
+                ))
             }
         }
     }
@@ -578,11 +589,82 @@ pub(super) fn lower_property(
         }
     }
     let base = lower_expr(entity, scope)?;
-    Ok(scope.cypher_call(
+    let fallback = scope.cypher_call(
         FUNC_CYPHER_PROP_GET,
         "cypher_prop_get",
-        vec![base, lit_text(prop)],
-    ))
+        vec![base.clone(), lit_text(prop)],
+    );
+    if let Some(graph) = scope.graph {
+        if graph.owned && !matches!(entity, Expression::Literal(_)) {
+            let nodes_tbl = graph.owned_nodes_table();
+            let edges_tbl = graph.owned_edges_table();
+            let path_lit = json_path_literal(prop);
+            let node_prop_sel = crate::lower::ast_builder::select_from_one(
+                None,
+                crate::lower::ast_builder::one_select(
+                    false,
+                    vec![crate::lower::ast_builder::result_col(
+                        fn_call("json_extract", vec![qual("_pn", "props"), path_lit.clone()]),
+                        None,
+                    )],
+                    Some(ast::FromClause {
+                        select: crate::lower::ast_builder::table_ref(&nodes_tbl, Some("_pn")),
+                        joins: Vec::new(),
+                    }),
+                    Some(crate::lower::ast_builder::bin(
+                        qual("_pn", "id"),
+                        ast::Operator::Equals,
+                        base.clone(),
+                    )),
+                    None,
+                ),
+                Vec::new(),
+                None,
+            );
+            let edge_prop_sel = crate::lower::ast_builder::select_from_one(
+                None,
+                crate::lower::ast_builder::one_select(
+                    false,
+                    vec![crate::lower::ast_builder::result_col(
+                        fn_call("json_extract", vec![qual("_pe", "props"), path_lit]),
+                        None,
+                    )],
+                    Some(ast::FromClause {
+                        select: crate::lower::ast_builder::table_ref(&edges_tbl, Some("_pe")),
+                        joins: Vec::new(),
+                    }),
+                    Some(crate::lower::ast_builder::bin(
+                        qual("_pe", "id"),
+                        ast::Operator::Equals,
+                        base.clone(),
+                    )),
+                    None,
+                ),
+                Vec::new(),
+                None,
+            );
+            let is_int = crate::lower::ast_builder::bin(
+                fn_call("typeof", vec![base]),
+                ast::Operator::Equals,
+                lit_text("integer"),
+            );
+            return Ok(Box::new(ast::Expr::Case {
+                base: None,
+                when_then_pairs: vec![(
+                    is_int,
+                    fn_call(
+                        "coalesce",
+                        vec![
+                            crate::lower::ast_builder::subquery(node_prop_sel),
+                            crate::lower::ast_builder::subquery(edge_prop_sel),
+                        ],
+                    ),
+                )],
+                else_expr: Some(fallback),
+            }));
+        }
+    }
+    Ok(fallback)
 }
 
 #[expect(

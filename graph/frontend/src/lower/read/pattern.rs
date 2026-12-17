@@ -9,7 +9,8 @@ use turso_graph_ir::RoleCardinality;
 
 use crate::error::{Error, Result};
 use crate::lower::ast_builder::{
-    and_all, bin, fn_call, is_null, json_path_literal, lit_int, lit_text, or_all, qual, table_ref,
+    and_all, bin, fn_call, is_null, join_left, json_path_literal, lateral_subquery, lit_int,
+    lit_text, name, one_select, or_all, qual, result_col, select_from_one, table_ref,
 };
 use crate::lower::expr::{lower_expr, VarBinding};
 use crate::schema_state::RegisteredSource;
@@ -21,6 +22,9 @@ use super::{
 
 impl<'a> StageBuilder<'a> {
     pub(super) fn lower_match(&mut self, clause: &MatchClause) -> Result<()> {
+        if clause.optional && self.graph.owned {
+            return self.lower_optional_match_lateral(clause);
+        }
         let mut match_edge_ids = Vec::new();
         for element in &clause.paths.elements {
             match element {
@@ -628,6 +632,27 @@ impl<'a> StageBuilder<'a> {
         };
 
         let mut edge_conds = Vec::new();
+        if let Some(var) = &rel.variable {
+            if let Some(
+                VarBinding::OwnedEdge {
+                    alias: prev_a,
+                    id_col: prev_c,
+                    ..
+                }
+                | VarBinding::AdoptedEdge {
+                    alias: prev_a,
+                    id_col: prev_c,
+                    ..
+                },
+            ) = self.scope.vars.get(&var.value)
+            {
+                edge_conds.push(bin(
+                    qual(&edge_alias, &id_col),
+                    ast::Operator::Equals,
+                    qual(prev_a, prev_c),
+                ));
+            }
+        }
         let prev_id = qual(&prev.alias, &prev.id_col);
         match rel.direction {
             Direction::Outgoing => {
@@ -740,5 +765,217 @@ impl<'a> StageBuilder<'a> {
         };
         let next_node = self.bind_node_with_target(next_pat, optional, Some(target_id))?;
         Ok((next_node, edge_id_expr))
+    }
+
+    /// Lowers an `OPTIONAL MATCH` clause (with optional multi-hop paths, bound
+    /// endpoint correlations, and `WHERE` predicate) as a single correlated
+    /// `LEFT JOIN LATERAL` subquery so any mismatch inside the optional pattern
+    /// or its `WHERE` clause nulls out every newly introduced variable together.
+    fn lower_optional_match_lateral(&mut self, clause: &MatchClause) -> Result<()> {
+        let outer_keys: std::collections::HashSet<String> =
+            self.scope.vars.keys().cloned().collect();
+        let outer_vars = self.scope.vars.clone();
+
+        let mut inner = StageBuilder::new(
+            self.graph,
+            self.scope.options.clone(),
+            self.ctes,
+            self.recursive,
+            self.scope.alias_seq,
+            std::mem::take(&mut self.scope.params),
+            std::mem::take(&mut self.scope.param_order),
+        );
+        inner.scope.vars = outer_vars;
+
+        let inner_res = (|| -> Result<(ast::Select, Vec<(String, VarBinding)>)> {
+            let mut match_edge_ids = Vec::new();
+            for element in &clause.paths.elements {
+                match element {
+                    PatternElement::Path(path) => {
+                        inner.lower_path(path, false, &mut match_edge_ids)?;
+                    }
+                    PatternElement::Roles(roles) => inner.lower_roles(roles, false)?,
+                }
+            }
+            for i in 0..match_edge_ids.len() {
+                for j in (i + 1)..match_edge_ids.len() {
+                    inner.predicates.push(bin(
+                        match_edge_ids[i].clone(),
+                        ast::Operator::NotEquals,
+                        match_edge_ids[j].clone(),
+                    ));
+                }
+            }
+            if let Some(pred) = &clause.predicate {
+                let cond = lower_expr(&pred.value, &mut inner.scope)?;
+                inner.predicates.push(cond);
+            }
+
+            let opt_alias = inner.fresh_alias("opt");
+            let mut new_vars: Vec<String> = inner
+                .scope
+                .vars
+                .keys()
+                .filter(|k| !outer_keys.contains(*k))
+                .cloned()
+                .collect();
+            new_vars.sort();
+
+            let mut cols = Vec::new();
+            let mut rebound = Vec::new();
+            for var_name in new_vars {
+                match inner.scope.vars.get(&var_name).cloned() {
+                    Some(VarBinding::OwnedNode {
+                        alias,
+                        id_col,
+                        labels_col,
+                        props_col,
+                        labels_table,
+                    }) => {
+                        let out_lbl = format!("_{var_name}__labels");
+                        let out_prp = format!("_{var_name}__props");
+                        cols.push(result_col(qual(&alias, &id_col), Some(&var_name)));
+                        cols.push(result_col(qual(&alias, &labels_col), Some(&out_lbl)));
+                        cols.push(result_col(qual(&alias, &props_col), Some(&out_prp)));
+                        rebound.push((
+                            var_name.clone(),
+                            VarBinding::OwnedNode {
+                                alias: opt_alias.clone(),
+                                id_col: var_name,
+                                labels_col: out_lbl,
+                                props_col: out_prp,
+                                labels_table,
+                            },
+                        ));
+                    }
+                    Some(VarBinding::OwnedEdge {
+                        alias,
+                        id_col,
+                        type_col,
+                        src_col,
+                        dst_col,
+                        props_col,
+                    }) => {
+                        let out_typ = format!("_{var_name}__type");
+                        let out_src = format!("_{var_name}__src");
+                        let out_dst = format!("_{var_name}__dst");
+                        let out_prp = format!("_{var_name}__props");
+                        cols.push(result_col(qual(&alias, &id_col), Some(&var_name)));
+                        cols.push(result_col(qual(&alias, &type_col), Some(&out_typ)));
+                        cols.push(result_col(qual(&alias, &src_col), Some(&out_src)));
+                        cols.push(result_col(qual(&alias, &dst_col), Some(&out_dst)));
+                        cols.push(result_col(qual(&alias, &props_col), Some(&out_prp)));
+                        rebound.push((
+                            var_name.clone(),
+                            VarBinding::OwnedEdge {
+                                alias: opt_alias.clone(),
+                                id_col: var_name,
+                                type_col: out_typ,
+                                src_col: out_src,
+                                dst_col: out_dst,
+                                props_col: out_prp,
+                            },
+                        ));
+                    }
+                    Some(VarBinding::Path {
+                        nodes_expr,
+                        rels_expr,
+                        hops_expr,
+                        ..
+                    }) => {
+                        let out_n = format!("_{var_name}__nodes");
+                        let out_r = format!("_{var_name}__rels");
+                        let out_h = format!("_{var_name}__hops");
+                        cols.push(result_col(nodes_expr, Some(&out_n)));
+                        cols.push(result_col(rels_expr, Some(&out_r)));
+                        cols.push(result_col(hops_expr, Some(&out_h)));
+                        rebound.push((
+                            var_name,
+                            VarBinding::Path {
+                                nodes_expr: qual(&opt_alias, &out_n),
+                                rels_expr: qual(&opt_alias, &out_r),
+                                hops_expr: qual(&opt_alias, &out_h),
+                                null_guard: Some(is_null(qual(&opt_alias, &out_n))),
+                            },
+                        ));
+                    }
+                    Some(VarBinding::Scalar { expr }) => {
+                        cols.push(result_col(expr, Some(&var_name)));
+                        rebound.push((
+                            var_name.clone(),
+                            VarBinding::Scalar {
+                                expr: qual(&opt_alias, &var_name),
+                            },
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if cols.is_empty() {
+                cols.push(result_col(lit_int(1), Some("_opt_ok")));
+            }
+            let from = inner.base.take().map(|select| ast::FromClause {
+                select,
+                joins: std::mem::take(&mut inner.joins),
+            });
+            let where_clause = and_all(std::mem::take(&mut inner.predicates));
+            let sel = select_from_one(
+                None,
+                one_select(false, cols, from, where_clause, None),
+                Vec::new(),
+                None,
+            );
+            Ok((sel, rebound))
+        })();
+
+        self.scope.alias_seq = inner.scope.alias_seq;
+        self.scope.params = inner.scope.params;
+        self.scope.param_order = inner.scope.param_order;
+        let (sel, rebound) = inner_res?;
+
+        if self.base.is_none() {
+            let dummy = select_from_one(
+                None,
+                one_select(
+                    false,
+                    vec![result_col(lit_int(1), Some("_d"))],
+                    None,
+                    None,
+                    None,
+                ),
+                Vec::new(),
+                None,
+            );
+            let dummy_alias = self.fresh_alias("optd");
+            self.base = Some(Box::new(ast::SelectTable::Select {
+                select: dummy,
+                alias: Some(ast::As::As(name(&dummy_alias))),
+                lateral: false,
+            }));
+        }
+
+        let opt_alias = rebound
+            .first()
+            .and_then(|(_, b)| match b {
+                VarBinding::OwnedNode { alias, .. } | VarBinding::OwnedEdge { alias, .. } => {
+                    Some(alias.clone())
+                }
+                VarBinding::Path { nodes_expr, .. } | VarBinding::Scalar { expr: nodes_expr } => {
+                    if let ast::Expr::Qualified(tbl, _) = nodes_expr.as_ref() {
+                        Some(tbl.as_str().to_owned())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| self.fresh_alias("opt"));
+
+        self.joins
+            .push(join_left(lateral_subquery(sel, &opt_alias), lit_int(1)));
+        for (var_name, binding) in rebound {
+            self.scope.vars.insert(var_name, binding);
+        }
+        Ok(())
     }
 }

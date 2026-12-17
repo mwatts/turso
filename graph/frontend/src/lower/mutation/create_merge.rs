@@ -34,7 +34,7 @@ pub(super) fn exec_create(
     for elem in &clause.paths.elements {
         match elem {
             PatternElement::Path(path) => {
-                create_path(conn, graph, graph_id, path, binding, params)?
+                create_path(conn, graph, graph_id, path, binding, params, true)?
             }
             PatternElement::Roles(roles) => {
                 create_role_relation(conn, graph, graph_id, roles, binding, params)?;
@@ -51,8 +51,9 @@ fn create_path(
     path: &PathPattern,
     binding: &mut HashMap<String, BoundValue>,
     params: &Parameters,
+    is_create: bool,
 ) -> Result<()> {
-    validate_create_or_merge_path(path, binding, true)?;
+    validate_create_or_merge_path(path, binding, is_create)?;
     let mut prev_id = ensure_node_for_create(conn, graph, graph_id, &path.start, binding, params)?;
     let mut path_nodes = vec![prev_id];
     let mut path_rels = Vec::new();
@@ -207,7 +208,7 @@ pub(super) fn exec_merge(
     } else {
         match &clause.path {
             PatternElement::Path(path) => {
-                create_path(conn, graph, graph_id, path, binding, params)?
+                create_path(conn, graph, graph_id, path, binding, params, false)?
             }
             PatternElement::Roles(roles) => {
                 create_role_relation(conn, graph, graph_id, roles, binding, params)?;
@@ -436,19 +437,16 @@ fn check_create_or_merge_node<'a>(
                     format!("VariableTypeConflict: `{name}` is not bound to a node"),
                 ));
             }
-            if is_create && (!pat.labels.is_empty() || !pat.properties.is_empty()) {
+            if !pat.labels.is_empty() || !pat.properties.is_empty() {
                 return Err(Error::cypher(
                     crate::error::STATUS_SYNTAX_ERROR,
                     format!(
-                        "VariableAlreadyBound: cannot declare labels or properties on bound variable `{name}` in CREATE"
+                        "VariableAlreadyBound: cannot declare labels or properties on bound variable `{name}`"
                     ),
                 ));
             }
         }
-        if is_create
-            && !local_nodes.insert(name)
-            && (!pat.labels.is_empty() || !pat.properties.is_empty())
-        {
+        if !local_nodes.insert(name) && (!pat.labels.is_empty() || !pat.properties.is_empty()) {
             return Err(Error::cypher(
                 crate::error::STATUS_SYNTAX_ERROR,
                 format!(
@@ -456,9 +454,7 @@ fn check_create_or_merge_node<'a>(
                 ),
             ));
         }
-        if !is_create {
-            local_nodes.insert(name);
-        }
+        let _ = is_create;
     }
     Ok(())
 }

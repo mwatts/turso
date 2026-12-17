@@ -644,9 +644,9 @@ pub(crate) fn lower_function(
                 .first()
                 .ok_or_else(|| Error::catalog("exists() requires 1 argument"))?;
             match &arg.value {
-                Expression::PatternPredicate { .. } | Expression::PatternSubquery { .. } => {
-                    lower_expr(&arg.value, scope)
-                }
+                Expression::PatternPredicate { .. }
+                | Expression::PatternSubquery { .. }
+                | Expression::QuerySubquery { .. } => lower_expr(&arg.value, scope),
                 _ => Ok(is_not_null(lower_expr(&arg.value, scope)?)),
             }
         }

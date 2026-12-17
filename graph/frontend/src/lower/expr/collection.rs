@@ -144,8 +144,10 @@ pub(super) fn lower_slice(
     let len_expr = fn_call("json_array_length", vec![base_expr.clone()]);
 
     let mut preds = Vec::new();
+    let mut null_bound_checks = Vec::new();
     if let Some(f) = from {
         let f_expr = lower_expr(&f.value, scope)?;
+        null_bound_checks.push(is_null(f_expr.clone()));
         let norm_from = Box::new(ast::Expr::Case {
             base: None,
             when_then_pairs: vec![(
@@ -162,6 +164,7 @@ pub(super) fn lower_slice(
     }
     if let Some(t) = to {
         let t_expr = lower_expr(&t.value, scope)?;
+        null_bound_checks.push(is_null(t_expr.clone()));
         let norm_to = Box::new(ast::Expr::Case {
             base: None,
             when_then_pairs: vec![(
@@ -198,9 +201,14 @@ pub(super) fn lower_slice(
         Vec::new(),
         None,
     );
+    let mut when_then_pairs = Vec::new();
+    if let Some(any_null) = or_all(null_bound_checks) {
+        when_then_pairs.push((any_null, lit_null()));
+    }
+    when_then_pairs.push((is_json_array_expr(base_expr), subquery(sel)));
     Ok(Box::new(ast::Expr::Case {
         base: None,
-        when_then_pairs: vec![(is_json_array_expr(base_expr), subquery(sel))],
+        when_then_pairs,
         else_expr: Some(lit_null()),
     }))
 }
