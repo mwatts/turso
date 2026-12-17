@@ -13,6 +13,10 @@ workspace = true
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = []
+fts = ["turso_graph_frontend/fts", "turso_core/fts"]
+
 [dev-dependencies]
 tempfile = { workspace = true }
 turso_ast = { workspace = true }

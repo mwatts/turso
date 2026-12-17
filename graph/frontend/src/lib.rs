@@ -11,9 +11,11 @@
 #![deny(unsafe_code)]
 
 mod catalog;
+mod constraints;
 mod ddl;
 mod dialect;
 mod error;
+mod fts;
 mod functions;
 mod hooks;
 mod lower;
@@ -31,12 +33,14 @@ pub use catalog::{
     GraphRegistration, NodeSourceRegistration, RelationshipSourceRegistration,
     RoleSourceRegistration,
 };
+pub use constraints::{GraphConstraint, RegisteredConstraint, SemanticOverlay};
 pub use dialect::{GraphDialect, GRAPH_DIALECT_NAME};
 pub use error::{
     Error, ErrorReport, Result, STATUS_CATALOG_ERROR, STATUS_CONSTRAINT_VIOLATION,
     STATUS_DATA_EXCEPTION, STATUS_DIVISION_BY_ZERO, STATUS_FEATURE_NOT_SUPPORTED,
     STATUS_INTERNAL_ERROR, STATUS_SYNTAX_ERROR,
 };
+pub use fts::{FtsHit, FtsIndexSpec, RegisteredFtsIndex};
 pub use open::{open_database, open_database_async, open_database_with_io, OpenDatabaseState};
 pub use params::{strip_explain_prefix, Parameters};
 pub use schema_init::{

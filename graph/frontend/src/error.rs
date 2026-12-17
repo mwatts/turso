@@ -138,12 +138,33 @@ fn core_error_report(err: &LimboError) -> ErrorReport {
             detail: dialect_error.detail.clone(),
             hint: dialect_error.hint.clone(),
         },
-        LimboError::Constraint(_) | LimboError::ConstraintViolation(_) => ErrorReport {
+        LimboError::Constraint(_) => ErrorReport {
             code: STATUS_CONSTRAINT_VIOLATION,
             message: err.to_string(),
             detail: None,
             hint: None,
         },
+        LimboError::ConstraintViolation(violation) => {
+            let mut parts = Vec::new();
+            if let Some(table) = &violation.table_name {
+                parts.push(format!("table={table}"));
+            }
+            if let Some(index) = &violation.index_name {
+                parts.push(format!("index={index}"));
+            }
+            if let Some(constraint) = &violation.constraint_name {
+                parts.push(format!("constraint={constraint}"));
+            }
+            if !violation.column_names.is_empty() {
+                parts.push(format!("columns={}", violation.column_names.join(",")));
+            }
+            ErrorReport {
+                code: STATUS_CONSTRAINT_VIOLATION,
+                message: violation.message.clone(),
+                detail: (!parts.is_empty()).then(|| parts.join(", ")),
+                hint: None,
+            }
+        }
         LimboError::ParseError(_) => ErrorReport {
             code: STATUS_SYNTAX_ERROR,
             message: err.to_string(),

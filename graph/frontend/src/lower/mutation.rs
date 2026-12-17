@@ -81,6 +81,9 @@ pub(crate) fn execute_mutation(
             }
         }
 
+        crate::constraints::enforce_owned_constraints(conn, graph)?;
+        crate::fts::sync_owned_fts_indexes(conn, graph)?;
+
         match return_clause {
             Some(ret) => eval_mutation_return(conn, graph, graph_id, ret, &rows, params, options),
             None => Ok(Vec::new()),

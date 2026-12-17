@@ -15,9 +15,17 @@ use crate::catalog::{
     create_owned_graph, drop_graph, infer_graph_from_schema, load_catalog_from_tables,
     register_graph, upsert_extension, GraphRegistration,
 };
+use crate::constraints::{
+    add_constraint, drop_constraint, get_semantic_overlay, list_constraints, set_semantic_overlay,
+    GraphConstraint, RegisteredConstraint, SemanticOverlay,
+};
 use crate::ddl::execute_graph_ddl;
 use crate::dialect::GRAPH_DIALECT_NAME;
 use crate::error::{Error, Result};
+use crate::fts::{
+    create_fts_index, drop_fts_index, list_fts_indexes, search_fts, FtsHit, FtsIndexSpec,
+    RegisteredFtsIndex,
+};
 use crate::functions::register_attach_functions;
 use crate::hooks::{CachedSnapshot, ExpandEstimate, FreshnessStamp, GraphSessionState};
 use crate::lower::mutation::bind_query_params;
@@ -245,6 +253,123 @@ impl GraphConnection {
         Ok(())
     }
 
+    /// Creates a Turso FTS v2 index (`USING fts(...)`) on `graph_name` and
+    /// persists its descriptor in `__turso_internal_g_ext`.
+    pub fn create_fts_index(
+        &self,
+        graph_name: &str,
+        spec: FtsIndexSpec,
+    ) -> Result<RegisteredFtsIndex> {
+        self.require_persistent_mode("create_fts_index")?;
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?
+            .clone();
+        let registered = create_fts_index(&self.conn, &graph, spec)?;
+        self.sync_after_catalog_write()?;
+        Ok(registered)
+    }
+
+    /// Drops a registered FTS v2 index from `graph_name`.
+    pub fn drop_fts_index(&self, graph_name: &str, index_name: &str) -> Result<bool> {
+        self.require_persistent_mode("drop_fts_index")?;
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?
+            .clone();
+        let dropped = drop_fts_index(&self.conn, &graph, index_name)?;
+        self.sync_after_catalog_write()?;
+        Ok(dropped)
+    }
+
+    /// Searches a registered FTS v2 index using `fts_match` / `fts_score`.
+    pub fn search_fts(
+        &self,
+        graph_name: &str,
+        index_name: &str,
+        query: &str,
+        limit: Option<i64>,
+    ) -> Result<Vec<FtsHit>> {
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?;
+        search_fts(&self.conn, graph, index_name, query, limit)
+    }
+
+    /// Lists all registered FTS v2 indexes on `graph_name`.
+    pub fn fts_indexes(&self, graph_name: &str) -> Result<Vec<RegisteredFtsIndex>> {
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?;
+        list_fts_indexes(graph)
+    }
+
+    /// Registers a graph constraint (compiling unique constraints into SQL
+    /// `CREATE UNIQUE INDEX`) and persists it in `__turso_internal_g_ext`.
+    pub fn add_constraint(
+        &self,
+        graph_name: &str,
+        constraint: GraphConstraint,
+    ) -> Result<RegisteredConstraint> {
+        self.require_persistent_mode("add_constraint")?;
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?
+            .clone();
+        let reg = add_constraint(&self.conn, &graph, constraint)?;
+        self.sync_after_catalog_write()?;
+        Ok(reg)
+    }
+
+    /// Drops a registered graph constraint and any backing SQL unique index.
+    pub fn drop_constraint(&self, graph_name: &str, constraint_name: &str) -> Result<bool> {
+        self.require_persistent_mode("drop_constraint")?;
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?
+            .clone();
+        let dropped = drop_constraint(&self.conn, &graph, constraint_name)?;
+        self.sync_after_catalog_write()?;
+        Ok(dropped)
+    }
+
+    /// Lists all constraints registered on `graph_name`.
+    pub fn constraints(&self, graph_name: &str) -> Result<Vec<RegisteredConstraint>> {
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?;
+        list_constraints(graph)
+    }
+
+    /// Persists a `SemanticOverlay` on `graph_name` in `__turso_internal_g_ext`.
+    pub fn set_semantic_overlay(&self, graph_name: &str, overlay: &SemanticOverlay) -> Result<()> {
+        self.require_persistent_mode("set_semantic_overlay")?;
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?
+            .clone();
+        set_semantic_overlay(&self.conn, &graph, overlay)?;
+        self.sync_after_catalog_write()?;
+        Ok(())
+    }
+
+    /// Returns the persisted `SemanticOverlay` on `graph_name`, if set.
+    pub fn semantic_overlay(&self, graph_name: &str) -> Result<Option<SemanticOverlay>> {
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?;
+        get_semantic_overlay(graph)
+    }
+
     /// Prepares a directly constructed `turso_ast::Stmt` via
     /// `Connection::prepare_ast_stmt`, preserving AST-based core reprepare.
     pub fn prepare_ast(&self, stmt: ast::Stmt) -> Result<GraphStatement> {
@@ -451,9 +576,15 @@ impl GraphConnection {
 
     fn sync_after_catalog_write(&self) -> Result<()> {
         self.session.invalidate_snapshots();
-        if self.mode == GraphHostMode::AttachPersistent {
-            let loaded = Arc::new(load_catalog_from_tables(&self.conn)?);
-            self.session.set_attach_catalog(loaded);
+        match self.mode {
+            GraphHostMode::DialectPinned => {
+                crate::catalog::reload_dialect_schema(&self.conn)?;
+            }
+            GraphHostMode::AttachPersistent => {
+                let loaded = Arc::new(load_catalog_from_tables(&self.conn)?);
+                self.session.set_attach_catalog(loaded);
+            }
+            GraphHostMode::AttachEphemeral => {}
         }
         *self.cached_schema.write() = self.conn.current_schema();
         Ok(())
