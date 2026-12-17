@@ -10,12 +10,12 @@ use turso_graph_cypher::{
 
 use crate::error::{Error, Result};
 use crate::functions::{
-    FUNC_CYPHER_ADD, FUNC_CYPHER_CAST_LIST, FUNC_CYPHER_CONCAT, FUNC_CYPHER_DIV,
-    FUNC_CYPHER_EQUALS, FUNC_CYPHER_IS_EMPTY, FUNC_CYPHER_JSON_OP, FUNC_CYPHER_PROP_GET,
-    FUNC_CYPHER_RANGE, FUNC_CYPHER_REVERSE, FUNC_CYPHER_SUB, FUNC_CYPHER_TO_BOOLEAN,
-    FUNC_DATETIME_ADD_DURATION, FUNC_DATETIME_SUB_DURATION, FUNC_DURATION_BETWEEN,
-    FUNC_DURATION_MAKE, FUNC_DURATION_PARSE, FUNC_SPLIT, FUNC_TEMPORAL_MAKE, FUNC_TEMPORAL_NOW,
-    FUNC_TEMPORAL_PARSE, FUNC_TEMPORAL_TRUNCATE,
+    FUNC_CYPHER_ADD, FUNC_CYPHER_CAST, FUNC_CYPHER_CAST_LIST, FUNC_CYPHER_COMPARE,
+    FUNC_CYPHER_CONCAT, FUNC_CYPHER_DIV, FUNC_CYPHER_EQUALS, FUNC_CYPHER_INDEX,
+    FUNC_CYPHER_IS_EMPTY, FUNC_CYPHER_JSON_OP, FUNC_CYPHER_PROP_GET, FUNC_CYPHER_RANGE,
+    FUNC_CYPHER_REVERSE, FUNC_CYPHER_SUB, FUNC_DATETIME_ADD_DURATION, FUNC_DATETIME_SUB_DURATION,
+    FUNC_DURATION_BETWEEN, FUNC_DURATION_MAKE, FUNC_DURATION_PARSE, FUNC_SPLIT, FUNC_TEMPORAL_MAKE,
+    FUNC_TEMPORAL_NOW, FUNC_TEMPORAL_PARSE, FUNC_TEMPORAL_TRUNCATE,
 };
 use crate::lower::ast_builder::{
     and_all, bin, cte, exists, fn_call, fn_call_star, fn_call_with_distinct, id, is_not_null,
@@ -527,55 +527,9 @@ fn lower_index(
     index: &Expression,
     scope: &mut ExprScope<'_>,
 ) -> Result<Box<ast::Expr>> {
-    let base_expr = lower_expr(base, scope)?;
+    let base_expr = lower_json_operand(base, scope)?;
     let idx_expr = lower_expr(index, scope)?;
-
-    // Dynamic map key vs list index (including negative list indices).
-    let neg_pos = bin(
-        fn_call("json_array_length", vec![base_expr.clone()]),
-        ast::Operator::Add,
-        idx_expr.clone(),
-    );
-    let pos_path = bin(
-        bin(lit_text("$["), ast::Operator::Concat, idx_expr.clone()),
-        ast::Operator::Concat,
-        lit_text("]"),
-    );
-    let neg_path = bin(
-        bin(lit_text("$["), ast::Operator::Concat, neg_pos.clone()),
-        ast::Operator::Concat,
-        lit_text("]"),
-    );
-    let key_path = bin(
-        bin(lit_text("$.\""), ast::Operator::Concat, idx_expr.clone()),
-        ast::Operator::Concat,
-        lit_text("\""),
-    );
-    Ok(Box::new(ast::Expr::Case {
-        base: None,
-        when_then_pairs: vec![
-            (
-                bin(
-                    fn_call("typeof", vec![idx_expr.clone()]),
-                    ast::Operator::Equals,
-                    lit_text("text"),
-                ),
-                fn_call("json_extract", vec![base_expr.clone(), key_path]),
-            ),
-            (
-                bin(idx_expr, ast::Operator::Less, lit_int(0)),
-                Box::new(ast::Expr::Case {
-                    base: None,
-                    when_then_pairs: vec![(
-                        bin(neg_pos, ast::Operator::Less, lit_int(0)),
-                        lit_null(),
-                    )],
-                    else_expr: Some(fn_call("json_extract", vec![base_expr.clone(), neg_path])),
-                }),
-            ),
-        ],
-        else_expr: Some(fn_call("json_extract", vec![base_expr, pos_path])),
-    }))
+    Ok(scope.cypher_call(FUNC_CYPHER_INDEX, "cypher_index", vec![base_expr, idx_expr]))
 }
 
 fn lower_slice(
@@ -867,26 +821,38 @@ fn lower_binary(
                 Ok(bin(l, ast::Operator::NotEquals, r))
             }
         }
-        BinaryOperator::Less => Ok(bin(
-            lower_expr(left, scope)?,
-            ast::Operator::Less,
-            lower_expr(right, scope)?,
-        )),
-        BinaryOperator::LessOrEqual => Ok(bin(
-            lower_expr(left, scope)?,
-            ast::Operator::LessEquals,
-            lower_expr(right, scope)?,
-        )),
-        BinaryOperator::Greater => Ok(bin(
-            lower_expr(left, scope)?,
-            ast::Operator::Greater,
-            lower_expr(right, scope)?,
-        )),
-        BinaryOperator::GreaterOrEqual => Ok(bin(
-            lower_expr(left, scope)?,
-            ast::Operator::GreaterEquals,
-            lower_expr(right, scope)?,
-        )),
+        BinaryOperator::Less
+        | BinaryOperator::LessOrEqual
+        | BinaryOperator::Greater
+        | BinaryOperator::GreaterOrEqual => {
+            let l = lower_expr(left, scope)?;
+            let r = lower_expr(right, scope)?;
+            if matches!(left, Expression::List(_) | Expression::Map(_))
+                || matches!(right, Expression::List(_) | Expression::Map(_))
+            {
+                let op_txt = match op {
+                    BinaryOperator::Less => "<",
+                    BinaryOperator::LessOrEqual => "<=",
+                    BinaryOperator::Greater => ">",
+                    BinaryOperator::GreaterOrEqual => ">=",
+                    _ => unreachable!(),
+                };
+                Ok(scope.cypher_call(
+                    FUNC_CYPHER_COMPARE,
+                    "cypher_compare",
+                    vec![lit_text(op_txt), l, r],
+                ))
+            } else {
+                let sql_op = match op {
+                    BinaryOperator::Less => ast::Operator::Less,
+                    BinaryOperator::LessOrEqual => ast::Operator::LessEquals,
+                    BinaryOperator::Greater => ast::Operator::Greater,
+                    BinaryOperator::GreaterOrEqual => ast::Operator::GreaterEquals,
+                    _ => unreachable!(),
+                };
+                Ok(bin(l, sql_op, r))
+            }
+        }
         BinaryOperator::Add => {
             let l = lower_expr(left, scope)?;
             let r = lower_expr(right, scope)?;
@@ -1383,6 +1349,25 @@ fn lower_function(
             Ok(fn_call("substr", args))
         }
         "size" => {
+            if let Some(first_arg) = arguments.first() {
+                match &first_arg.value {
+                    Expression::Variable(v)
+                        if matches!(scope.vars.get(v), Some(VarBinding::Path { .. })) =>
+                    {
+                        return Err(Error::cypher(
+                            crate::error::STATUS_SYNTAX_ERROR,
+                            "InvalidArgumentType: size() cannot be applied to a path; use length()",
+                        ));
+                    }
+                    Expression::PatternPredicate { .. } => {
+                        return Err(Error::cypher(
+                            crate::error::STATUS_SYNTAX_ERROR,
+                            "InvalidArgumentType: size() cannot be applied to a pattern predicate",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
             let args = lower_args(arguments, scope)?;
             let arg = args
                 .into_iter()
@@ -1554,8 +1539,16 @@ fn lower_function(
             ))
         }
         "toboolean" | "tobooleanornull" => {
-            let args = lower_args(arguments, scope)?;
-            Ok(scope.cypher_call(FUNC_CYPHER_TO_BOOLEAN, "cypher_to_boolean", args))
+            let val = lower_args(arguments, scope)?
+                .into_iter()
+                .next()
+                .unwrap_or_else(lit_null);
+            let strict = i64::from(lc == "toboolean");
+            Ok(scope.cypher_call(
+                FUNC_CYPHER_CAST,
+                "cypher_cast",
+                vec![lit_text("toboolean"), val, lit_int(strict)],
+            ))
         }
         "e" => Ok(fn_call("exp", vec![lit_real(1.0)])),
         "rand" => Ok(bin(
@@ -1704,39 +1697,42 @@ fn lower_function(
             let args = lower_args(arguments, scope)?;
             Ok(scope.cypher_call(FUNC_DATETIME_SUB_DURATION, "datetime_sub_duration", args))
         }
-        "tointeger" | "tointegerornull" => Ok(Box::new(ast::Expr::Cast {
-            expr: lower_args(arguments, scope)?
+        "tointeger" | "tointegerornull" => {
+            let val = lower_args(arguments, scope)?
                 .into_iter()
                 .next()
-                .unwrap_or_else(lit_null),
-            type_name: Some(ast::Type {
-                name: "INTEGER".to_owned(),
-                size: None,
-                array_dimensions: 0,
-            }),
-        })),
-        "tofloat" | "tofloatornull" => Ok(Box::new(ast::Expr::Cast {
-            expr: lower_args(arguments, scope)?
+                .unwrap_or_else(lit_null);
+            let strict = i64::from(lc == "tointeger");
+            Ok(scope.cypher_call(
+                FUNC_CYPHER_CAST,
+                "cypher_cast",
+                vec![lit_text("tointeger"), val, lit_int(strict)],
+            ))
+        }
+        "tofloat" | "tofloatornull" => {
+            let val = lower_args(arguments, scope)?
                 .into_iter()
                 .next()
-                .unwrap_or_else(lit_null),
-            type_name: Some(ast::Type {
-                name: "REAL".to_owned(),
-                size: None,
-                array_dimensions: 0,
-            }),
-        })),
-        "tostring" | "tostringornull" => Ok(Box::new(ast::Expr::Cast {
-            expr: lower_args(arguments, scope)?
+                .unwrap_or_else(lit_null);
+            let strict = i64::from(lc == "tofloat");
+            Ok(scope.cypher_call(
+                FUNC_CYPHER_CAST,
+                "cypher_cast",
+                vec![lit_text("tofloat"), val, lit_int(strict)],
+            ))
+        }
+        "tostring" | "tostringornull" => {
+            let val = lower_args(arguments, scope)?
                 .into_iter()
                 .next()
-                .unwrap_or_else(lit_null),
-            type_name: Some(ast::Type {
-                name: "TEXT".to_owned(),
-                size: None,
-                array_dimensions: 0,
-            }),
-        })),
+                .unwrap_or_else(lit_null);
+            let strict = i64::from(lc == "tostring");
+            Ok(scope.cypher_call(
+                FUNC_CYPHER_CAST,
+                "cypher_cast",
+                vec![lit_text("tostring"), val, lit_int(strict)],
+            ))
+        }
         _ => {
             let lowered = lower_args(arguments, scope)?;
             Ok(fn_call_with_distinct(fn_name, lowered, distinct))
@@ -1751,6 +1747,23 @@ fn lower_quantifier(
     predicate: &Expression,
     scope: &mut ExprScope<'_>,
 ) -> Result<Box<ast::Expr>> {
+    if let Expression::List(items) = list {
+        let non_numeric_list = !items.is_empty()
+            && items.iter().all(|item| {
+                matches!(
+                    item.value,
+                    Expression::Literal(Literal::Text(_) | Literal::Boolean(_))
+                )
+            });
+        if non_numeric_list && expr_uses_var_in_numeric_op(predicate, var) {
+            return Err(Error::cypher(
+                crate::error::STATUS_SYNTAX_ERROR,
+                format!(
+                    "InvalidArgumentType: arithmetic operator cannot be applied to non-numeric `{var}`"
+                ),
+            ));
+        }
+    }
     let list_expr = lower_expr(list, scope)?;
     let q_alias = scope.fresh_alias("q");
     let prev = scope.vars.insert(
@@ -1901,6 +1914,32 @@ fn is_json_array_expr(expr: Box<ast::Expr>) -> Box<ast::Expr> {
         )],
         else_expr: Some(lit_int(0)),
     })
+}
+
+fn expr_uses_var_in_numeric_op(expr: &Expression, var: &str) -> bool {
+    match expr {
+        Expression::Binary {
+            left,
+            operator:
+                BinaryOperator::Subtract
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo
+                | BinaryOperator::Power,
+            right,
+        } => {
+            matches!(&left.value, Expression::Variable(v) if v == var)
+                || matches!(&right.value, Expression::Variable(v) if v == var)
+                || expr_uses_var_in_numeric_op(&left.value, var)
+                || expr_uses_var_in_numeric_op(&right.value, var)
+        }
+        Expression::Binary { left, right, .. } => {
+            expr_uses_var_in_numeric_op(&left.value, var)
+                || expr_uses_var_in_numeric_op(&right.value, var)
+        }
+        Expression::Unary { operand, .. } => expr_uses_var_in_numeric_op(&operand.value, var),
+        _ => false,
+    }
 }
 
 fn validate_boolean_operand(expr: &Expression) -> Result<()> {

@@ -691,6 +691,210 @@ pub(super) fn cypher_cast_list(args: &[Value]) -> Result<Value> {
     Ok(render_json(&JsonValue::Array(out)))
 }
 
+pub(super) fn cypher_index(args: &[Value]) -> Result<Value> {
+    let (Some(base), Some(index)) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(base, Value::Null) || matches!(index, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let Value::Text(raw) = base else {
+        return Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "InvalidArgumentType: cannot index non-list/non-map value",
+        ));
+    };
+    let Some(container) = parse_json_container(raw.as_str()) else {
+        return Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "InvalidArgumentType: cannot index non-list/non-map value",
+        ));
+    };
+    match container {
+        JsonValue::Array(arr) => {
+            let Value::Numeric(Numeric::Integer(raw_idx)) = index else {
+                return Err(cypher_limbo_error(
+                    STATUS_DATA_EXCEPTION,
+                    "InvalidArgumentType: list index must be an integer",
+                ));
+            };
+            let len = arr.len() as i64;
+            let resolved = if *raw_idx < 0 {
+                len + *raw_idx
+            } else {
+                *raw_idx
+            };
+            if resolved < 0 || resolved >= len {
+                Ok(Value::Null)
+            } else {
+                Ok(json_value_to_turso(&arr[resolved as usize]))
+            }
+        }
+        JsonValue::Object(map) => {
+            let Value::Text(key) = index else {
+                return Err(cypher_limbo_error(
+                    STATUS_DATA_EXCEPTION,
+                    "InvalidArgumentType: map index must be a string",
+                ));
+            };
+            Ok(map
+                .get(key.as_str())
+                .map(json_value_to_turso)
+                .unwrap_or(Value::Null))
+        }
+        _ => Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "InvalidArgumentType: cannot index scalar value",
+        )),
+    }
+}
+
+pub(super) fn cypher_cast(args: &[Value]) -> Result<Value> {
+    let (Some(Value::Text(kind)), Some(val), Some(Value::Numeric(Numeric::Integer(strict)))) =
+        (args.first(), args.get(1), args.get(2))
+    else {
+        return Ok(Value::Null);
+    };
+    if matches!(val, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let is_strict = *strict != 0;
+    let reject = |msg: &str| -> Result<Value> {
+        if is_strict {
+            Err(cypher_limbo_error(STATUS_DATA_EXCEPTION, msg))
+        } else {
+            Ok(Value::Null)
+        }
+    };
+    match kind.as_str() {
+        "tointeger" => match val {
+            Value::Numeric(Numeric::Integer(i)) => Ok(Value::from_i64(*i)),
+            Value::Numeric(Numeric::Float(f)) => {
+                let fv = f64::from(*f);
+                if fv.is_nan() || fv.is_infinite() {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::from_i64(fv as i64))
+                }
+            }
+            Value::Text(s) => {
+                if parse_json_container(s.as_str()).is_some() {
+                    return reject("InvalidArgumentType: toInteger() cannot convert list or map");
+                }
+                let t = s.as_str().trim();
+                if let Ok(i) = t.parse::<i64>() {
+                    Ok(Value::from_i64(i))
+                } else if let Ok(f) = t.parse::<f64>() {
+                    if f.is_finite() {
+                        Ok(Value::from_i64(f as i64))
+                    } else {
+                        Ok(Value::Null)
+                    }
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            _ => reject("InvalidArgumentType: invalid argument to toInteger()"),
+        },
+        "tofloat" => match val {
+            Value::Numeric(Numeric::Integer(i)) => Ok(Value::from_f64(*i as f64)),
+            Value::Numeric(Numeric::Float(f)) => Ok(Value::from_f64(f64::from(*f))),
+            Value::Text(s) => {
+                if parse_json_container(s.as_str()).is_some() {
+                    return reject("InvalidArgumentType: toFloat() cannot convert list or map");
+                }
+                match s.as_str().trim().parse::<f64>() {
+                    Ok(f) => Ok(Value::from_f64(f)),
+                    Err(_) => Ok(Value::Null),
+                }
+            }
+            _ => reject("InvalidArgumentType: invalid argument to toFloat()"),
+        },
+        "tostring" => match val {
+            Value::Numeric(Numeric::Integer(i)) => Ok(Value::build_text(i.to_string())),
+            Value::Numeric(Numeric::Float(f)) => Ok(Value::build_text(f64::from(*f).to_string())),
+            Value::Text(s) => {
+                if parse_json_container(s.as_str()).is_some() {
+                    return reject("InvalidArgumentType: toString() cannot convert list or map");
+                }
+                Ok(Value::build_text(s.as_str().to_owned()))
+            }
+            _ => reject("InvalidArgumentType: invalid argument to toString()"),
+        },
+        "toboolean" => match val {
+            Value::Numeric(Numeric::Integer(0)) => Ok(Value::from_i64(0)),
+            Value::Numeric(Numeric::Integer(1)) => Ok(Value::from_i64(1)),
+            Value::Text(s) => {
+                if parse_json_container(s.as_str()).is_some() {
+                    return reject("InvalidArgumentValue: toBoolean() cannot convert list or map");
+                }
+                match s.as_str().trim().to_ascii_lowercase().as_str() {
+                    "true" => Ok(Value::from_i64(1)),
+                    "false" => Ok(Value::from_i64(0)),
+                    _ => Ok(Value::Null),
+                }
+            }
+            _ => reject("InvalidArgumentValue: invalid argument to toBoolean()"),
+        },
+        _ => Ok(Value::Null),
+    }
+}
+
+pub(super) fn cypher_compare(args: &[Value]) -> Result<Value> {
+    let (Some(Value::Text(op)), Some(left), Some(right)) = (args.first(), args.get(1), args.get(2))
+    else {
+        return Ok(Value::Null);
+    };
+    if matches!(left, Value::Null) || matches!(right, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let ord = match (left, right) {
+        (Value::Numeric(a), Value::Numeric(b)) => {
+            let fa = numeric_f64(*a);
+            let fb = numeric_f64(*b);
+            if fa.is_nan() || fb.is_nan() {
+                return Ok(Value::from_i64(0));
+            }
+            fa.partial_cmp(&fb)
+        }
+        _ => cypher_json_cmp(&to_comparison_json(left), &to_comparison_json(right)),
+    };
+    let Some(ordering) = ord else {
+        return Ok(Value::Null);
+    };
+    let matched = match op.as_str() {
+        "<" => ordering.is_lt(),
+        "<=" => ordering.is_le(),
+        ">" => ordering.is_gt(),
+        ">=" => ordering.is_ge(),
+        _ => return Ok(Value::Null),
+    };
+    Ok(Value::from_i64(i64::from(matched)))
+}
+
+fn cypher_json_cmp(a: &JsonValue, b: &JsonValue) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (JsonValue::Null, _) | (_, JsonValue::Null) => None,
+        (JsonValue::Bool(x), JsonValue::Bool(y)) => Some(x.cmp(y)),
+        (JsonValue::Number(x), JsonValue::Number(y)) => {
+            let fx = x.as_f64()?;
+            let fy = y.as_f64()?;
+            fx.partial_cmp(&fy)
+        }
+        (JsonValue::String(x), JsonValue::String(y)) => Some(x.cmp(y)),
+        (JsonValue::Array(la), JsonValue::Array(lb)) => {
+            for (ea, eb) in la.iter().zip(lb.iter()) {
+                match cypher_json_cmp(ea, eb) {
+                    Some(std::cmp::Ordering::Equal) => {}
+                    other => return other,
+                }
+            }
+            Some(la.len().cmp(&lb.len()))
+        }
+        _ => None,
+    }
+}
+
 fn json_step<'a>(cur: &'a JsonValue, step: &JsonValue) -> Option<&'a JsonValue> {
     match cur {
         JsonValue::Object(map) => step.as_str().and_then(|k| map.get(k)),

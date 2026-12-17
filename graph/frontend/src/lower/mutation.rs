@@ -427,6 +427,7 @@ fn create_path(
     binding: &mut HashMap<String, BoundValue>,
     params: &Parameters,
 ) -> Result<()> {
+    validate_create_or_merge_path(path, binding, true)?;
     let mut prev_id = ensure_node_for_create(conn, graph, graph_id, &path.start, binding, params)?;
     let mut path_nodes = vec![prev_id];
     let mut path_rels = Vec::new();
@@ -550,6 +551,9 @@ fn exec_merge(
     params: &Parameters,
     options: LowerOptions,
 ) -> Result<()> {
+    if let PatternElement::Path(path) = &clause.path {
+        validate_create_or_merge_path(path, binding, false)?;
+    }
     // Resolve property map expressions against `binding` (e.g. `MERGE (c:City {name: person.bornIn})`)
     // before running the existence probe so outer bound variables are materialized as literals.
     let resolved_elem =
@@ -1818,6 +1822,102 @@ fn exprs_structurally_equal(a: &Expression, b: &Expression) -> bool {
         }
         _ => false,
     }
+}
+
+fn validate_create_or_merge_path(
+    path: &PathPattern,
+    binding: &HashMap<String, BoundValue>,
+    is_create: bool,
+) -> Result<()> {
+    let mut local_nodes: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut local_edges: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    check_create_or_merge_node(
+        &path.start,
+        binding,
+        is_create,
+        &mut local_nodes,
+        &local_edges,
+    )?;
+    for (rel, next_pat) in &path.steps {
+        if rel.range.is_some() {
+            return Err(Error::cypher(
+                crate::error::STATUS_SYNTAX_ERROR,
+                "CreatingVarLength: variable-length relationships are not allowed in CREATE/MERGE",
+            ));
+        }
+        if is_create && matches!(rel.direction, Direction::Both) {
+            return Err(Error::cypher(
+                crate::error::STATUS_SYNTAX_ERROR,
+                "RequiresDirectedRelationship: relationships in CREATE must be directed",
+            ));
+        }
+        if rel.types.len() != 1 {
+            return Err(Error::cypher(
+                crate::error::STATUS_SYNTAX_ERROR,
+                "InvalidRelationshipType: CREATE/MERGE relationship must have exactly one type",
+            ));
+        }
+        if let Some(rvar) = &rel.variable {
+            let rname = rvar.value.as_str();
+            if local_nodes.contains(rname)
+                || local_edges.contains(rname)
+                || binding.contains_key(rname)
+            {
+                return Err(Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    format!(
+                        "VariableAlreadyBound: relationship variable `{rname}` is already bound"
+                    ),
+                ));
+            }
+            local_edges.insert(rname);
+        }
+        check_create_or_merge_node(next_pat, binding, is_create, &mut local_nodes, &local_edges)?;
+    }
+    Ok(())
+}
+
+fn check_create_or_merge_node<'a>(
+    pat: &'a NodePattern,
+    binding: &HashMap<String, BoundValue>,
+    is_create: bool,
+    local_nodes: &mut std::collections::HashSet<&'a str>,
+    local_edges: &std::collections::HashSet<&'a str>,
+) -> Result<()> {
+    if let Some(var) = &pat.variable {
+        let name = var.value.as_str();
+        if local_edges.contains(name) {
+            return Err(Error::cypher(
+                crate::error::STATUS_SYNTAX_ERROR,
+                format!("VariableTypeConflict: `{name}` is already bound as a relationship"),
+            ));
+        }
+        if let Some(existing) = binding.get(name) {
+            if !matches!(existing, BoundValue::Node(_)) {
+                return Err(Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    format!("VariableTypeConflict: `{name}` is not bound to a node"),
+                ));
+            }
+            if is_create && (!pat.labels.is_empty() || !pat.properties.is_empty()) {
+                return Err(Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    format!(
+                        "VariableAlreadyBound: cannot declare labels or properties on bound variable `{name}` in CREATE"
+                    ),
+                ));
+            }
+        }
+        if !local_nodes.insert(name) && (!pat.labels.is_empty() || !pat.properties.is_empty()) {
+            return Err(Error::cypher(
+                crate::error::STATUS_SYNTAX_ERROR,
+                format!(
+                    "VariableAlreadyBound: duplicate labels or properties on `{name}` in pattern"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn resolve_pattern_elem_props(
