@@ -6,7 +6,7 @@ use crate::{
     CallClause, Clause, CreateClause, DeleteClause, Expression, ForeachClause, MatchClause,
     MergeClause, PatternElement, ProjectionClause, ProjectionItem, PropertyTarget, Query,
     RemoveClause, RemoveItem, SetClause, SetItem, SortItem, Span, Spanned, UnionBranch,
-    UnwindClause,
+    UnwindClause, YieldItem,
 };
 
 use super::expr::walk_expression;
@@ -316,8 +316,11 @@ fn walk_unwind(pair: Pair<'_, Rule>) -> Result<UnwindClause, ParseError> {
 fn walk_call(pair: Pair<'_, Rule>) -> Result<CallClause, ParseError> {
     let span = pair_span(&pair);
     let mut name = None;
+    let mut explicit_args = false;
     let mut arguments = Vec::new();
+    let mut yield_all = false;
     let mut yields = Vec::new();
+    let mut predicate = None;
     for child in pair.into_inner() {
         match child.as_rule() {
             Rule::qualified_name => {
@@ -332,20 +335,50 @@ fn walk_call(pair: Pair<'_, Rule>) -> Result<CallClause, ParseError> {
                     .join(".");
                 name = Some(Spanned::new(joined, name_span));
             }
-            Rule::expression_list => {
-                arguments = child
-                    .into_inner()
-                    .map(walk_expression)
-                    .collect::<Result<Vec<_>, _>>()?;
+            Rule::call_args => {
+                explicit_args = true;
+                for arg_list in child.into_inner() {
+                    if arg_list.as_rule() == Rule::expression_list {
+                        arguments = arg_list
+                            .into_inner()
+                            .map(walk_expression)
+                            .collect::<Result<Vec<_>, _>>()?;
+                    }
+                }
             }
-            Rule::identifier => yields.push(walk_identifier(child)),
+            Rule::yield_clause => {
+                for ychild in child.into_inner() {
+                    match ychild.as_rule() {
+                        Rule::yield_all => yield_all = true,
+                        Rule::yield_item => {
+                            let yspan = pair_span(&ychild);
+                            let mut idents = ychild.into_inner().filter(|item| {
+                                matches!(item.as_rule(), Rule::identifier | Rule::alias_identifier)
+                            });
+                            let col = idents
+                                .next()
+                                .ok_or_else(|| ParseError::at(yspan, "YIELD item has no name"))?;
+                            let alias = idents.next().map(walk_identifier);
+                            yields.push(YieldItem {
+                                name: walk_identifier(col),
+                                alias,
+                            });
+                        }
+                        Rule::where_clause => predicate = Some(walk_where(ychild)?),
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
     Ok(CallClause {
         name: name.ok_or_else(|| ParseError::at(span, "CALL has no procedure name"))?,
+        explicit_args,
         arguments,
+        yield_all,
         yields,
+        predicate,
     })
 }
 

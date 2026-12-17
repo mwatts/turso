@@ -27,7 +27,9 @@ use crate::fts::{
 use crate::functions::register_attach_functions;
 use crate::hooks::{CachedSnapshot, ExpandEstimate, FreshnessStamp, GraphSessionState};
 use crate::lower::mutation::bind_query_params;
-use crate::lower::{compile_explain_query, compile_read_query, is_mutation_query, LowerOptions};
+use crate::lower::{
+    compile_explain_query, compile_read_query, is_mutation_query, LowerOptions, ProcedureSpec,
+};
 use crate::params::Parameters;
 use crate::port::{
     AttachEphemeralAdapter, AttachPersistentAdapter, CatalogHostPort, DialectCatalogAdapter,
@@ -530,9 +532,20 @@ impl GraphConnection {
         self.session.invalidate_snapshots();
     }
 
+    /// Registers a session-scoped Cypher procedure callable via `CALL ... YIELD ...`.
+    pub fn register_procedure(&self, spec: ProcedureSpec) {
+        self.session.register_procedure(spec);
+    }
+
+    /// Removes all session-scoped Cypher procedures.
+    pub fn clear_procedures(&self) {
+        self.session.clear_procedures();
+    }
+
     fn lower_options(&self) -> LowerOptions {
         LowerOptions {
             use_typed_calls: self.host.supports_typed_calls(),
+            procedures: self.session.procedures(),
         }
     }
 

@@ -1,20 +1,127 @@
 //! Index, slice, list comprehension, `reduce(...)`, and list quantifier lowering.
 
 use turso_ast as ast;
-use turso_graph_cypher::{Expression, Literal, QuantifierKind, Spanned};
+use turso_graph_cypher::{Expression, Literal, MapProjectionItem, QuantifierKind, Spanned};
 
 use crate::error::{Error, Result};
 use crate::functions::FUNC_CYPHER_INDEX;
 use crate::lower::ast_builder::{
-    and_all, bin, cte, exists, fn_call, fn_call_star, id, is_null, lit_int, lit_null, lit_text,
-    one_select, or_all, qual, result_col, select_from_one, sorted_col, subquery, table_call,
-    table_ref, unary,
+    and_all, bin, cte, exists, fn_call, fn_call_star, id, is_null, json_path_literal, lit_int,
+    lit_null, lit_text, one_select, or_all, qual, result_col, select_from_one, sorted_col,
+    subquery, table_call, table_ref, unary,
 };
 
 use super::{
-    expr_uses_var_in_numeric_op, is_json_array_expr, lower_expr, lower_json_operand, restore_var,
-    safe_json_array_expr, ExprScope, VarBinding,
+    expr_uses_var_in_numeric_op, is_json_array_expr, lower_expr, lower_json_operand,
+    lower_property, lower_variable, restore_var, safe_json_array_expr, ExprScope, VarBinding,
 };
+
+pub(super) fn lower_map_projection(
+    var_name: &str,
+    items: &[MapProjectionItem],
+    scope: &mut ExprScope<'_>,
+) -> Result<Box<ast::Expr>> {
+    let binding = scope.vars.get(var_name).cloned().ok_or_else(|| {
+        Error::cypher(
+            crate::error::STATUS_SYNTAX_ERROR,
+            format!("UndefinedVariable: `{var_name}` is not defined"),
+        )
+    })?;
+
+    let (null_check, base_props_json) = match &binding {
+        VarBinding::OwnedNode {
+            alias,
+            id_col,
+            props_col,
+            ..
+        }
+        | VarBinding::OwnedEdge {
+            alias,
+            id_col,
+            props_col,
+            ..
+        } => (
+            qual(alias, id_col),
+            fn_call("json", vec![qual(alias, props_col)]),
+        ),
+        VarBinding::AdoptedNode { alias, id_col, .. }
+        | VarBinding::AdoptedEdge { alias, id_col, .. } => (qual(alias, id_col), lit_text("{}")),
+        VarBinding::Path { nodes_expr, .. } => (nodes_expr.clone(), lit_text("{}")),
+        VarBinding::Scalar { expr } => {
+            let checked = scope.cypher_call(
+                crate::functions::FUNC_CYPHER_PROP_GET,
+                "cypher_prop_get",
+                vec![expr.clone(), lit_text("__turso_require_map__")],
+            );
+            (checked.clone(), fn_call("json", vec![checked]))
+        }
+    };
+
+    let has_all = items
+        .iter()
+        .any(|i| matches!(i, MapProjectionItem::AllProperties(_)));
+    let mut acc = if has_all {
+        fn_call("coalesce", vec![base_props_json, lit_text("{}")])
+    } else {
+        fn_call("json", vec![lit_text("{}")])
+    };
+
+    let var_expr = Expression::Variable(var_name.to_owned());
+    for item in items {
+        let (key, val_expr, is_literal_text) = match item {
+            MapProjectionItem::AllProperties(_) => continue,
+            MapProjectionItem::Property(prop) => {
+                let val = lower_property(&var_expr, &prop.value, scope)?;
+                (prop.value.as_str(), val, false)
+            }
+            MapProjectionItem::Literal { key, value } => {
+                let val = lower_expr(&value.value, scope)?;
+                let is_lit_text = matches!(value.value, Expression::Literal(Literal::Text(_)));
+                (key.value.as_str(), val, is_lit_text)
+            }
+            MapProjectionItem::Variable(var) => {
+                let val = lower_variable(&var.value, scope)?;
+                (var.value.as_str(), val, false)
+            }
+        };
+        let embedded = if is_literal_text {
+            val_expr
+        } else {
+            embed_json_if_container(val_expr)
+        };
+        acc = fn_call("json_set", vec![acc, json_path_literal(key), embedded]);
+    }
+
+    Ok(fn_call(
+        "json",
+        vec![Box::new(ast::Expr::Case {
+            base: None,
+            when_then_pairs: vec![(is_null(null_check), lit_null())],
+            else_expr: Some(acc),
+        })],
+    ))
+}
+
+fn embed_json_if_container(expr: Box<ast::Expr>) -> Box<ast::Expr> {
+    let is_text = bin(
+        fn_call("typeof", vec![expr.clone()]),
+        ast::Operator::Equals,
+        lit_text("text"),
+    );
+    let first_ch = fn_call("substr", vec![expr.clone(), lit_int(1), lit_int(1)]);
+    let starts_container = or_all(vec![
+        bin(first_ch.clone(), ast::Operator::Equals, lit_text("[")),
+        bin(first_ch, ast::Operator::Equals, lit_text("{")),
+    ])
+    .expect("two items");
+    let valid = fn_call("json_valid", vec![expr.clone()]);
+    let cond = and_all(vec![is_text, starts_container, valid]).expect("non-empty");
+    Box::new(ast::Expr::Case {
+        base: None,
+        when_then_pairs: vec![(cond, fn_call("json", vec![expr.clone()]))],
+        else_expr: Some(expr),
+    })
+}
 
 pub(super) fn lower_index(
     base: &Expression,

@@ -10,6 +10,7 @@
 //! - N-ary `RolePattern` lowering for both adopted (`One`/`Many`) and owned graphs
 //! - Zero SQL string formatting or re-parsing.
 
+mod call_proc;
 mod pattern;
 mod projection;
 mod vlp;
@@ -18,13 +19,13 @@ use std::collections::HashMap;
 
 use turso_ast as ast;
 use turso_graph_cypher::{
-    Clause, Expression, Pattern, PatternElement, ProjectionItem, Query, Spanned,
+    Clause, Expression, PathPattern, Pattern, PatternElement, ProjectionItem, Query, Spanned,
 };
 
 use crate::error::{Error, Result};
 use crate::lower::ast_builder::{
-    and_all, bin, exists, fn_call_star, join_cross, join_inner, join_left, lit_int, lit_text, name,
-    one_select, qual, result_col, select_from_one, subquery, table_ref,
+    and_all, bin, exists, fn_call, fn_call_star, join_cross, join_inner, join_left, lit_int,
+    lit_text, name, one_select, qual, result_col, select_from_one, subquery, table_ref,
 };
 use crate::lower::expr::{lower_expr, ExprScope, VarBinding};
 use crate::lower::{CompiledQuery, LowerOptions};
@@ -47,7 +48,7 @@ pub(crate) fn lower_query(
     let (first, result_types) = lower_branch(
         graph,
         &query.clauses,
-        options,
+        options.clone(),
         &mut ctes,
         &mut recursive,
         &mut alias_seq,
@@ -69,7 +70,7 @@ pub(crate) fn lower_query(
         let (sel, _) = lower_branch(
             graph,
             &branch.clauses,
-            options,
+            options.clone(),
             &mut ctes,
             &mut recursive,
             &mut alias_seq,
@@ -116,7 +117,7 @@ pub(crate) fn lower_pattern_subquery(
     let mut stage = StageBuilder {
         graph,
         scope: ExprScope {
-            options: outer_scope.options,
+            options: outer_scope.options.clone(),
             graph: Some(graph),
             vars: outer_scope.vars.clone(),
             params: std::mem::take(&mut outer_scope.params),
@@ -187,6 +188,97 @@ pub(crate) fn lower_pattern_subquery(
     } else {
         Ok(exists(sel))
     }
+}
+
+/// Compiles a correlated pattern comprehension
+/// `[ [p =] (a)-[r]->(b) [WHERE pred] | proj ]` into a scalar subquery
+/// `coalesce((SELECT json_group_array(<proj>) FROM ... WHERE ...), '[]')`.
+pub(crate) fn lower_pattern_comprehension(
+    graph: &RegisteredGraph,
+    outer_scope: &mut ExprScope<'_>,
+    path: &PathPattern,
+    predicate: Option<&Spanned<Expression>>,
+    projection: &Expression,
+) -> Result<Box<ast::Expr>> {
+    let mut local_ctes = Vec::new();
+    let mut local_recursive = false;
+    let mut stage = StageBuilder::new(
+        graph,
+        outer_scope.options.clone(),
+        &mut local_ctes,
+        &mut local_recursive,
+        outer_scope.alias_seq,
+        std::mem::take(&mut outer_scope.params),
+        std::mem::take(&mut outer_scope.param_order),
+    );
+    stage.scope.vars.clone_from(&outer_scope.vars);
+
+    let result = (|| -> Result<ast::Select> {
+        let mut edge_ids = Vec::new();
+        stage.lower_path(path, false, &mut edge_ids)?;
+        for i in 0..edge_ids.len() {
+            for j in (i + 1)..edge_ids.len() {
+                stage.predicates.push(bin(
+                    edge_ids[i].clone(),
+                    ast::Operator::NotEquals,
+                    edge_ids[j].clone(),
+                ));
+            }
+        }
+        if let Some(pred) = predicate {
+            let cond = lower_expr(&pred.value, &mut stage.scope)?;
+            stage.predicates.push(cond);
+        }
+        let raw_proj = lower_expr(projection, &mut stage.scope)?;
+        let proj_is_json = matches!(
+            projection,
+            Expression::List(_)
+                | Expression::Map(_)
+                | Expression::MapProjection { .. }
+                | Expression::ListComprehension { .. }
+                | Expression::PatternComprehension { .. }
+        ) || matches!(
+            projection,
+            Expression::Variable(v)
+                if matches!(stage.scope.vars.get(v), Some(VarBinding::Path { .. }))
+        );
+        let proj_expr = if proj_is_json {
+            fn_call("json", vec![raw_proj])
+        } else {
+            raw_proj
+        };
+        let from = stage.base.take().map(|select| ast::FromClause {
+            select,
+            joins: std::mem::take(&mut stage.joins),
+        });
+        let where_clause = and_all(std::mem::take(&mut stage.predicates));
+        let with = (!stage.ctes.is_empty()).then(|| ast::With {
+            recursive: *stage.recursive,
+            ctes: std::mem::take(stage.ctes),
+        });
+        Ok(select_from_one(
+            with,
+            one_select(
+                false,
+                vec![result_col(
+                    fn_call("json_group_array", vec![proj_expr]),
+                    None,
+                )],
+                from,
+                where_clause,
+                None,
+            ),
+            Vec::new(),
+            None,
+        ))
+    })();
+
+    outer_scope.params = stage.scope.params;
+    outer_scope.param_order = stage.scope.param_order;
+    outer_scope.alias_seq = stage.scope.alias_seq;
+
+    let sel = result?;
+    Ok(fn_call("coalesce", vec![subquery(sel), lit_text("[]")]))
 }
 
 pub(super) struct StageBuilder<'a> {
@@ -394,6 +486,18 @@ pub(super) fn lower_branch_with_vars(
                 Clause::Match(m) => stage.lower_match(m)?,
                 Clause::Unwind(u) => stage.lower_unwind(&u.expression.value, &u.alias.value)?,
                 Clause::CallSubquery(sub) => stage.lower_call_subquery(sub)?,
+                Clause::Call(call) => {
+                    let is_standalone = clauses.len() == 1;
+                    let is_final = idx + 1 == clauses.len();
+                    if let Some(done) = stage.lower_call_procedure(
+                        call,
+                        is_standalone,
+                        is_final,
+                        export_entities,
+                    )? {
+                        return Ok(done);
+                    }
+                }
                 Clause::With(with_proj) => {
                     // Inside `CALL { WITH x ... }`, a leading importing WITH simply
                     // narrows the correlated outer bindings without materializing a CTE

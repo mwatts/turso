@@ -8,7 +8,8 @@ use std::collections::HashMap;
 
 use turso_ast as ast;
 use turso_graph_cypher::{
-    BinaryOperator, Expression, Literal, Pattern, PatternElement, Spanned, UnaryOperator,
+    BinaryOperator, Expression, Literal, MapProjectionItem, Pattern, PatternElement, Spanned,
+    UnaryOperator,
 };
 
 use crate::error::{Error, Result};
@@ -21,9 +22,10 @@ use crate::lower::LowerOptions;
 use crate::schema_state::RegisteredGraph;
 
 use binary::{lower_binary, lower_has_labels};
-use call::lower_function;
+pub(crate) use call::lower_function;
 use collection::{
-    lower_index, lower_list_comprehension, lower_quantifier, lower_reduce, lower_slice,
+    lower_index, lower_list_comprehension, lower_map_projection, lower_quantifier, lower_reduce,
+    lower_slice,
 };
 
 /// How a bound Cypher variable is represented in the active SQL `FROM` scope.
@@ -240,6 +242,25 @@ pub(crate) fn lower_expr(expr: &Expression, scope: &mut ExprScope<'_>) -> Result
             map.as_deref(),
             scope,
         ),
+        Expression::PatternComprehension {
+            path,
+            predicate,
+            projection,
+        } => {
+            let graph = scope.graph.ok_or_else(|| {
+                Error::not_supported("pattern comprehension requires an active graph context")
+            })?;
+            crate::lower::read::lower_pattern_comprehension(
+                graph,
+                scope,
+                path,
+                predicate.as_deref(),
+                &projection.value,
+            )
+        }
+        Expression::MapProjection { variable, items } => {
+            lower_map_projection(&variable.value, items, scope)
+        }
         Expression::Reduce {
             accumulator,
             initial,
@@ -439,6 +460,20 @@ pub(crate) fn contains_aggregate(expr: &Expression) -> bool {
         }
         Expression::List(items) => items.iter().any(|i| contains_aggregate(&i.value)),
         Expression::Map(entries) => entries.iter().any(|(_, v)| contains_aggregate(&v.value)),
+        Expression::MapProjection { items, .. } => items.iter().any(|item| match item {
+            MapProjectionItem::Literal { value, .. } => contains_aggregate(&value.value),
+            _ => false,
+        }),
+        Expression::PatternComprehension {
+            predicate,
+            projection,
+            ..
+        } => {
+            predicate
+                .as_deref()
+                .is_some_and(|p| contains_aggregate(&p.value))
+                || contains_aggregate(&projection.value)
+        }
         _ => false,
     }
 }
@@ -453,7 +488,7 @@ fn lower_literal(lit: &Literal) -> Box<ast::Expr> {
     }
 }
 
-fn lower_variable(var: &str, scope: &ExprScope<'_>) -> Result<Box<ast::Expr>> {
+pub(super) fn lower_variable(var: &str, scope: &ExprScope<'_>) -> Result<Box<ast::Expr>> {
     match scope.vars.get(var) {
         Some(VarBinding::OwnedNode { alias, id_col, .. })
         | Some(VarBinding::OwnedEdge { alias, id_col, .. })
@@ -488,7 +523,7 @@ fn lower_variable(var: &str, scope: &ExprScope<'_>) -> Result<Box<ast::Expr>> {
     }
 }
 
-fn lower_property(
+pub(super) fn lower_property(
     entity: &Expression,
     prop: &str,
     scope: &mut ExprScope<'_>,

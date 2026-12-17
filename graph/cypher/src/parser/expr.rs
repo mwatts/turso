@@ -3,11 +3,12 @@
 use pest::iterators::Pair;
 
 use crate::{
-    BinaryOperator, Expression, Literal, PathPattern, QuantifierKind, Span, Spanned, UnaryOperator,
+    BinaryOperator, Expression, Literal, MapProjectionItem, PathPattern, QuantifierKind, Span,
+    Spanned, UnaryOperator,
 };
 
 use super::clause::walk_where;
-use super::pattern::{walk_node, walk_pattern, walk_relationship};
+use super::pattern::{walk_node, walk_path, walk_pattern, walk_relationship};
 use super::{
     identifier_text, only_child, pair_span, parse_f64, parse_i64, parse_radix, parse_string,
     unexpected, walk_identifier, ParseError, ParsedProperties, Rule,
@@ -46,7 +47,9 @@ pub(super) fn walk_expression(pair: Pair<'_, Rule>) -> Result<Spanned<Expression
         Rule::case_expression => walk_case(pair)?,
         Rule::quantifier_expression => walk_quantifier(pair)?,
         Rule::reduce_expression => walk_reduce(pair)?,
+        Rule::pattern_comprehension => walk_pattern_comprehension(pair)?,
         Rule::list_comprehension => walk_list_comprehension(pair)?,
+        Rule::map_projection => walk_map_projection(pair)?,
         Rule::pattern_subquery => walk_pattern_subquery(pair)?,
         Rule::pattern_predicate => walk_pattern_predicate(pair)?,
         Rule::list_literal => Expression::List(
@@ -348,6 +351,82 @@ fn walk_quantifier(pair: Pair<'_, Rule>) -> Result<Expression, ParseError> {
         variable,
         list: Box::new(list),
         predicate: Box::new(predicate),
+    })
+}
+
+fn walk_pattern_comprehension(pair: Pair<'_, Rule>) -> Result<Expression, ParseError> {
+    let span = pair_span(&pair);
+    let mut path = None;
+    let mut predicate = None;
+    let mut projection = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::pattern_comp_path => path = Some(walk_path(child)?),
+            Rule::where_clause => predicate = Some(Box::new(walk_where(child)?)),
+            Rule::expression => projection = Some(Box::new(walk_expression(child)?)),
+            _ => {}
+        }
+    }
+    Ok(Expression::PatternComprehension {
+        path: Box::new(
+            path.ok_or_else(|| ParseError::at(span, "pattern comprehension has no path"))?,
+        ),
+        predicate,
+        projection: projection
+            .ok_or_else(|| ParseError::at(span, "pattern comprehension has no projection"))?,
+    })
+}
+
+fn walk_map_projection(pair: Pair<'_, Rule>) -> Result<Expression, ParseError> {
+    let span = pair_span(&pair);
+    let mut variable = None;
+    let mut items = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::identifier => variable = Some(walk_identifier(child)),
+            Rule::map_projection_item => {
+                let inner = only_child(child)?;
+                let item_span = pair_span(&inner);
+                let item = match inner.as_rule() {
+                    Rule::map_projection_all => MapProjectionItem::AllProperties(item_span),
+                    Rule::map_projection_property => {
+                        let prop = inner
+                            .into_inner()
+                            .find(|c| {
+                                matches!(c.as_rule(), Rule::alias_identifier | Rule::identifier)
+                            })
+                            .ok_or_else(|| {
+                                ParseError::at(item_span, "map projection property has no name")
+                            })?;
+                        MapProjectionItem::Property(walk_identifier(prop))
+                    }
+                    Rule::map_projection_literal => {
+                        let mut parts = inner.into_inner();
+                        let key = parts.next().ok_or_else(|| {
+                            ParseError::at(item_span, "map projection literal has no key")
+                        })?;
+                        let value = parts.next().ok_or_else(|| {
+                            ParseError::at(item_span, "map projection literal has no value")
+                        })?;
+                        MapProjectionItem::Literal {
+                            key: walk_identifier(key),
+                            value: walk_expression(value)?,
+                        }
+                    }
+                    Rule::map_projection_variable => {
+                        let var = only_child(inner)?;
+                        MapProjectionItem::Variable(walk_identifier(var))
+                    }
+                    rule => return Err(unexpected(&inner, "map projection item", rule)),
+                };
+                items.push(item);
+            }
+            _ => {}
+        }
+    }
+    Ok(Expression::MapProjection {
+        variable: variable.ok_or_else(|| ParseError::at(span, "map projection has no variable"))?,
+        items,
     })
 }
 

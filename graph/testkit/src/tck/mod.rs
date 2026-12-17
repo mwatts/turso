@@ -11,8 +11,8 @@ use std::{
 use gherkin::{Feature, GherkinEnv, Scenario, Step, StepType};
 use regex::Regex;
 use thiserror::Error;
-use turso_core::Value;
-use turso_graph_frontend::Parameters;
+use turso_core::{Numeric, Value};
+use turso_graph_frontend::{Parameters, ProcedureSpec, ProcedureValue};
 
 use crate::{
     history::{recorded_at, result_digest_with, ResultOrdering},
@@ -454,6 +454,7 @@ fn execute_case(
             return (Outcome::Failed, None, Some(error.to_string()), "execution");
         }
     };
+    register_tck_procedures(case, fixture.session.connection());
     if let Some(name) = named_graph(case) {
         let setup = match named_graph_setup(name) {
             Ok(setup) => setup,
@@ -570,6 +571,77 @@ fn execute_case(
                 )
             }
         }
+    }
+}
+
+fn register_tck_procedures(case: &TckCase, conn: &turso_graph_frontend::GraphConnection) {
+    const PREFIX: &str = "there exists a procedure ";
+    for step in &case.steps {
+        let Some(rest) = step.value.strip_prefix(PREFIX) else {
+            continue;
+        };
+        let rest = rest.trim().trim_end_matches(':').trim();
+        let Some(open) = rest.find('(') else {
+            continue;
+        };
+        let name = rest[..open].trim().to_owned();
+        let Some(close) = rest[open + 1..].find(')').map(|off| open + 1 + off) else {
+            continue;
+        };
+        let in_str = rest[open + 1..close].trim();
+        let after_in = rest[close + 1..].trim();
+        let Some(rhs) = after_in.strip_prefix("::") else {
+            continue;
+        };
+        let out_str = rhs
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim();
+        let parse_sig = |sig: &str| -> Vec<String> {
+            if sig.is_empty() {
+                return Vec::new();
+            }
+            sig.split(',')
+                .filter_map(|part| {
+                    let p = part.split("::").next()?.trim();
+                    (!p.is_empty()).then(|| p.to_owned())
+                })
+                .collect()
+        };
+        let inputs = parse_sig(in_str);
+        let outputs = parse_sig(out_str);
+        let mut rows = Vec::new();
+        if let Some(table) = &step.table {
+            for data_row in table.rows.iter().skip(1) {
+                let mut cells = Vec::with_capacity(data_row.len());
+                for cell in data_row {
+                    let pv = match parameter_value(cell) {
+                        Some(Value::Null) | None => ProcedureValue::Null,
+                        Some(Value::Numeric(Numeric::Integer(i))) => {
+                            if cell.trim().eq_ignore_ascii_case("true") {
+                                ProcedureValue::Bool(true)
+                            } else if cell.trim().eq_ignore_ascii_case("false") {
+                                ProcedureValue::Bool(false)
+                            } else {
+                                ProcedureValue::Int(i)
+                            }
+                        }
+                        Some(Value::Numeric(Numeric::Float(f))) => ProcedureValue::Float(f.into()),
+                        Some(Value::Text(t)) => ProcedureValue::Text(t.as_str().to_owned()),
+                        Some(_) => ProcedureValue::Null,
+                    };
+                    cells.push(pv);
+                }
+                rows.push(cells);
+            }
+        }
+        conn.register_procedure(ProcedureSpec {
+            name,
+            inputs,
+            outputs,
+            rows,
+        });
     }
 }
 

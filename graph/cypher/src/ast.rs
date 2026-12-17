@@ -56,10 +56,19 @@ pub enum Clause {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct YieldItem {
+    pub name: Spanned<String>,
+    pub alias: Option<Spanned<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct CallClause {
     pub name: Spanned<String>,
+    pub explicit_args: bool,
     pub arguments: Vec<Spanned<Expression>>,
-    pub yields: Vec<Spanned<String>>,
+    pub yield_all: bool,
+    pub yields: Vec<YieldItem>,
+    pub predicate: Option<Spanned<Expression>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -355,6 +364,17 @@ pub enum QuantifierKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum MapProjectionItem {
+    AllProperties(Span),
+    Property(Spanned<String>),
+    Literal {
+        key: Spanned<String>,
+        value: Spanned<Expression>,
+    },
+    Variable(Spanned<String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Expression {
     Literal(Literal),
     Variable(String),
@@ -421,6 +441,15 @@ pub enum Expression {
         list: Box<Spanned<Expression>>,
         predicate: Option<Box<Spanned<Expression>>>,
         map: Option<Box<Spanned<Expression>>>,
+    },
+    PatternComprehension {
+        path: Box<PathPattern>,
+        predicate: Option<Box<Spanned<Expression>>>,
+        projection: Box<Spanned<Expression>>,
+    },
+    MapProjection {
+        variable: Spanned<String>,
+        items: Vec<MapProjectionItem>,
     },
     Function {
         name: Spanned<String>,

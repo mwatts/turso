@@ -72,7 +72,7 @@ pub(crate) fn execute_mutation(
                         &mut rows,
                         &mut known_vars,
                         params,
-                        options,
+                        options.clone(),
                     )?;
                 }
             }
@@ -151,7 +151,7 @@ fn exec_clause(
         Clause::Merge(m) => {
             collect_pattern_var_names(std::slice::from_ref(&m.path), known_vars);
             for binding in rows.iter_mut() {
-                exec_merge(conn, graph, graph_id, m, binding, params, options)?;
+                exec_merge(conn, graph, graph_id, m, binding, params, options.clone())?;
             }
         }
         Clause::Set(s) => {
@@ -175,7 +175,14 @@ fn exec_clause(
         Clause::Foreach(fe) => {
             for binding in rows.iter() {
                 exec_foreach(
-                    conn, graph, graph_id, fe, binding, known_vars, params, options,
+                    conn,
+                    graph,
+                    graph_id,
+                    fe,
+                    binding,
+                    known_vars,
+                    params,
+                    options.clone(),
                 )?;
             }
         }
@@ -224,7 +231,7 @@ fn exec_foreach(
                 &mut inner_rows,
                 &mut inner_known,
                 params,
-                options,
+                options.clone(),
             )?;
         }
     }

@@ -401,7 +401,7 @@ pub(super) fn eval_mutation_return(
 
         // Project every variable as (var, _var__props, _var__labels) per binding row.
         for binding in bindings {
-            let mut scope = ExprScope::new(options, Some(graph));
+            let mut scope = ExprScope::new(options.clone(), Some(graph));
             scope.params = std::mem::take(&mut shared_params);
             scope.param_order = std::mem::take(&mut shared_param_order);
             scope.alias_seq = alias_seq;
@@ -605,7 +605,7 @@ pub(super) fn eval_mutation_return(
     let mut inferred_types = Vec::new();
 
     for binding in bindings {
-        let mut scope = ExprScope::new(options, Some(graph));
+        let mut scope = ExprScope::new(options.clone(), Some(graph));
         scope.params = std::mem::take(&mut shared_params);
         scope.param_order = std::mem::take(&mut shared_param_order);
         scope.alias_seq = alias_seq;
@@ -908,6 +908,7 @@ pub(super) fn eval_scalar_expr(
     let mut scope = ExprScope::new(
         LowerOptions {
             use_typed_calls: false,
+            procedures: std::sync::Arc::from([]),
         },
         Some(graph),
     );

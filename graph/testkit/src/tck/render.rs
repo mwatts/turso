@@ -493,6 +493,44 @@ pub(super) fn stringify_rows_with_entities(
                             json.as_str(),
                         )
                         .unwrap_or_else(|| json.to_string()),
+                        (_, Value::Text(json))
+                            if json.as_str().starts_with('[')
+                                && json.as_str().contains("\"nodes\"")
+                                && json.as_str().contains("\"relationships\"") =>
+                        {
+                            render_path_list(
+                                connection,
+                                labels_table,
+                                &edges_table,
+                                graph,
+                                json.as_str(),
+                            )
+                            .unwrap_or_else(|| {
+                                stringify_value(
+                                    value,
+                                    column_type == Some(&turso_graph_ir::ValueType::Boolean),
+                                )
+                            })
+                        }
+                        (_, Value::Text(json))
+                            if json.as_str().starts_with('{')
+                                && json.as_str().contains("\"nodes\"")
+                                && json.as_str().contains("\"relationships\"") =>
+                        {
+                            render_path(
+                                connection,
+                                labels_table,
+                                &edges_table,
+                                graph,
+                                json.as_str(),
+                            )
+                            .unwrap_or_else(|| {
+                                stringify_value(
+                                    value,
+                                    column_type == Some(&turso_graph_ir::ValueType::Boolean),
+                                )
+                            })
+                        }
                         _ => stringify_value(
                             value,
                             column_type == Some(&turso_graph_ir::ValueType::Boolean),
@@ -711,4 +749,29 @@ fn render_path(
     }
     rendered.push('>');
     Some(rendered)
+}
+
+fn render_path_list(
+    connection: &std::sync::Arc<turso_core::Connection>,
+    labels_table: &str,
+    edges_table: &str,
+    graph: turso_graph_ir::GraphId,
+    raw_json: &str,
+) -> Option<String> {
+    let items: Vec<serde_json::Value> = serde_json::from_str(raw_json).ok()?;
+    let mut rendered = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = item.as_object()?;
+        if !obj.contains_key("nodes") || !obj.contains_key("relationships") {
+            return None;
+        }
+        rendered.push(render_path(
+            connection,
+            labels_table,
+            edges_table,
+            graph,
+            &item.to_string(),
+        )?);
+    }
+    Some(format!("[{}]", rendered.join(", ")))
 }

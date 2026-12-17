@@ -17,7 +17,7 @@ use crate::lower::ast_builder::{
 
 use super::{is_json_array_expr, lower_args, lower_expr, ExprScope, VarBinding};
 
-pub(super) fn lower_function(
+pub(crate) fn lower_function(
     fn_name: &str,
     arguments: &[Spanned<Expression>],
     distinct: bool,

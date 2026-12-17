@@ -15,6 +15,7 @@ use turso_core::{Connection, ConnectionHooks, SavepointMemo};
 use turso_graph_ir::GraphId;
 use turso_graph_runtime::Graph;
 
+use crate::lower::ProcedureSpec;
 use crate::schema_state::SchemaState;
 
 /// Freshness stamp captured when a CSR snapshot was built.
@@ -48,6 +49,7 @@ struct InnerState {
     was_in_write_tx: bool,
     expand_estimate: Option<ExpandEstimate>,
     attach_catalog: Option<Arc<SchemaState>>,
+    procedures: Vec<ProcedureSpec>,
 }
 
 /// Shared session state for both `DialectHost` and `AttachHost`.
@@ -116,6 +118,22 @@ impl GraphSessionState {
 
     pub(crate) fn attach_catalog(&self) -> Option<Arc<SchemaState>> {
         self.inner.read().attach_catalog.clone()
+    }
+
+    pub(crate) fn register_procedure(&self, spec: ProcedureSpec) {
+        let mut inner = self.inner.write();
+        inner
+            .procedures
+            .retain(|existing| !existing.name.eq_ignore_ascii_case(&spec.name));
+        inner.procedures.push(spec);
+    }
+
+    pub(crate) fn clear_procedures(&self) {
+        self.inner.write().procedures.clear();
+    }
+
+    pub(crate) fn procedures(&self) -> Arc<[ProcedureSpec]> {
+        Arc::from(self.inner.read().procedures.as_slice())
     }
 }
 

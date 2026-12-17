@@ -43,7 +43,7 @@ impl<'a> StageBuilder<'a> {
         let (first, _, first_exported) = lower_branch_with_vars(
             self.graph,
             &sub_query.clauses,
-            self.scope.options,
+            self.scope.options.clone(),
             &mut sub_ctes,
             &mut sub_recursive,
             &mut self.scope.alias_seq,
@@ -59,7 +59,7 @@ impl<'a> StageBuilder<'a> {
             let (sel, _, branch_exported) = lower_branch_with_vars(
                 self.graph,
                 &branch.clauses,
-                self.scope.options,
+                self.scope.options.clone(),
                 &mut sub_ctes,
                 &mut sub_recursive,
                 &mut self.scope.alias_seq,
@@ -108,7 +108,7 @@ impl<'a> StageBuilder<'a> {
             let (first_s, _, first_s_exported) = lower_branch_with_vars(
                 self.graph,
                 &sub_query.clauses,
-                self.scope.options,
+                self.scope.options.clone(),
                 &mut scalar_ctes,
                 &mut scalar_recursive,
                 &mut self.scope.alias_seq,
@@ -122,7 +122,7 @@ impl<'a> StageBuilder<'a> {
                 let (sel, _, _) = lower_branch_with_vars(
                     self.graph,
                     &branch.clauses,
-                    self.scope.options,
+                    self.scope.options.clone(),
                     &mut scalar_ctes,
                     &mut scalar_recursive,
                     &mut self.scope.alias_seq,

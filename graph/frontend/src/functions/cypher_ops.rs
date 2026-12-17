@@ -387,6 +387,17 @@ pub(super) fn cypher_prop_get(args: &[Value]) -> Result<Value> {
         return Ok(Value::Null);
     }
     let prop_name = prop.as_str();
+    if prop_name == "__turso_require_map__" {
+        if let Value::Text(raw) = base {
+            if let Some(JsonValue::Object(_)) = parse_json_container(raw.as_str()) {
+                return Ok(Value::build_text(raw.as_str().to_owned()));
+            }
+        }
+        return Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "InvalidArgumentType: map projection requires a map, node, or relationship",
+        ));
+    }
     let Value::Text(raw) = base else {
         return Ok(Value::Null);
     };

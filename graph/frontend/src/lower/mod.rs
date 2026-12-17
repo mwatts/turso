@@ -6,19 +6,46 @@ pub(crate) mod expr;
 pub(crate) mod mutation;
 pub(crate) mod read;
 
+use std::sync::Arc;
+
 use turso_ast as ast;
 use turso_graph_cypher::{Clause, Query};
 
 use crate::error::Result;
 use crate::schema_state::RegisteredGraph;
 
+/// Pure-data cell value stored in a session-registered Cypher procedure table
+/// (decoupled from `turso_core::Value` so the read compiler stays core-free).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProcedureValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+/// Definition of a session-registered Cypher procedure callable via
+/// `CALL name(args...) YIELD ...`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcedureSpec {
+    pub name: String,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    /// Rows with `inputs.len() + outputs.len()` columns: input values first,
+    /// followed by output values.
+    pub rows: Vec<Vec<ProcedureValue>>,
+}
+
 /// Compilation options controlled by the active host mode.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct LowerOptions {
     /// When true (`DialectHost`), Cypher built-ins run via pure-Rust
     /// `native_ext`; when false (`AttachHost`), via dynamically registered
     /// static extension functions.
     pub(crate) use_typed_calls: bool,
+    /// Session-registered procedures visible to `CALL proc(...) YIELD ...`.
+    pub(crate) procedures: Arc<[ProcedureSpec]>,
 }
 
 /// Output of compiling a read-only Cypher query into `turso_ast::Select`,

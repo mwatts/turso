@@ -42,6 +42,7 @@ pub use error::{
     STATUS_INTERNAL_ERROR, STATUS_SYNTAX_ERROR,
 };
 pub use fts::{FtsHit, FtsIndexSpec, RegisteredFtsIndex};
+pub use lower::{ProcedureSpec, ProcedureValue};
 pub use open::{open_database, open_database_async, open_database_with_io, OpenDatabaseState};
 pub use params::{strip_explain_prefix, Parameters};
 pub use schema_init::{
