@@ -8,9 +8,9 @@ use crate::functions::{
     FUNC_CYPHER_CAST, FUNC_CYPHER_CAST_LIST, FUNC_CYPHER_COT, FUNC_CYPHER_IS_EMPTY,
     FUNC_CYPHER_MIN_MAX, FUNC_CYPHER_PERCENTILE_CONT, FUNC_CYPHER_PERCENTILE_DISC,
     FUNC_CYPHER_RAISE, FUNC_CYPHER_RANGE, FUNC_CYPHER_REVERSE, FUNC_CYPHER_STDEV,
-    FUNC_DATETIME_ADD_DURATION, FUNC_DATETIME_SUB_DURATION, FUNC_DURATION_BETWEEN,
-    FUNC_DURATION_MAKE, FUNC_DURATION_PARSE, FUNC_SPLIT, FUNC_TEMPORAL_GET, FUNC_TEMPORAL_MAKE,
-    FUNC_TEMPORAL_NOW, FUNC_TEMPORAL_PARSE, FUNC_TEMPORAL_TRUNCATE,
+    FUNC_CYPHER_VECTOR_OP, FUNC_DATETIME_ADD_DURATION, FUNC_DATETIME_SUB_DURATION,
+    FUNC_DURATION_BETWEEN, FUNC_DURATION_MAKE, FUNC_DURATION_PARSE, FUNC_SPLIT, FUNC_TEMPORAL_GET,
+    FUNC_TEMPORAL_MAKE, FUNC_TEMPORAL_NOW, FUNC_TEMPORAL_PARSE, FUNC_TEMPORAL_TRUNCATE,
 };
 use crate::lower::ast_builder::{
     bin, fn_call, fn_call_star, fn_call_with_distinct, is_not_null, is_null, lit_int, lit_null,
@@ -997,6 +997,93 @@ pub(crate) fn lower_function(
         }
         "shortestpath" | "allshortestpaths" | "shortest_path" | "all_shortest_paths" => {
             lower_shortest_path_call(&lc, arguments, scope)
+        }
+        "cosine_distance" => {
+            let mut args = lower_args(arguments, scope)?;
+            if args.len() != 2 {
+                return Err(Error::catalog("cosine_distance() requires 2 arguments"));
+            }
+            let b = fn_call("vector", vec![args.remove(1)]);
+            let a = fn_call("vector", vec![args.remove(0)]);
+            Ok(fn_call("vector_distance_cos", vec![a, b]))
+        }
+        "l2_distance" | "vector_distance" => {
+            let mut args = lower_args(arguments, scope)?;
+            if args.len() != 2 {
+                return Err(Error::catalog(format!("{fn_name}() requires 2 arguments")));
+            }
+            let b = fn_call("vector", vec![args.remove(1)]);
+            let a = fn_call("vector", vec![args.remove(0)]);
+            Ok(fn_call("vector_distance_l2", vec![a, b]))
+        }
+        "vector_similarity" => {
+            let mut args = lower_args(arguments, scope)?;
+            if args.len() != 2 {
+                return Err(Error::catalog("vector_similarity() requires 2 arguments"));
+            }
+            let b = fn_call("vector", vec![args.remove(1)]);
+            let a = fn_call("vector", vec![args.remove(0)]);
+            Ok(bin(
+                lit_real(1.0),
+                ast::Operator::Subtract,
+                fn_call("vector_distance_cos", vec![a, b]),
+            ))
+        }
+        "inner_product" | "vector_dot" => {
+            let mut args = lower_args(arguments, scope)?;
+            if args.len() != 2 {
+                return Err(Error::catalog(format!("{fn_name}() requires 2 arguments")));
+            }
+            let b = fn_call("vector", vec![args.remove(1)]);
+            let a = fn_call("vector", vec![args.remove(0)]);
+            Ok(crate::lower::ast_builder::unary(
+                ast::UnaryOperator::Negative,
+                fn_call("vector_distance_dot", vec![a, b]),
+            ))
+        }
+        "subvector" => {
+            let mut args = lower_args(arguments, scope)?;
+            if args.len() != 3 {
+                return Err(Error::catalog("subvector() requires 3 arguments"));
+            }
+            let count = args.remove(2);
+            let start_1based = args.remove(1);
+            let vec_expr = fn_call("vector", vec![args.remove(0)]);
+            let start_0 = bin(start_1based, ast::Operator::Subtract, lit_int(1));
+            let end_0 = bin(start_0.clone(), ast::Operator::Add, count);
+            Ok(fn_call(
+                "vector_extract",
+                vec![fn_call("vector_slice", vec![vec_expr, start_0, end_0])],
+            ))
+        }
+        "l1_distance" => {
+            let mut args = lower_args(arguments, scope)?;
+            if args.len() != 2 {
+                return Err(Error::catalog("l1_distance() requires 2 arguments"));
+            }
+            let b = args.remove(1);
+            let a = args.remove(0);
+            Ok(scope.cypher_call(
+                FUNC_CYPHER_VECTOR_OP,
+                "cypher_vector_op",
+                vec![lit_text("l1_distance"), a, b],
+            ))
+        }
+        "vector_dims" | "vector_norm" | "l2_normalize" | "binary_quantize" => {
+            let mut args = lower_args(arguments, scope)?;
+            if args.len() != 1 {
+                return Err(Error::catalog(format!("{fn_name}() requires 1 argument")));
+            }
+            let op_name = match lc.as_str() {
+                "vector_dims" => "dims",
+                "vector_norm" => "norm",
+                other => other,
+            };
+            Ok(scope.cypher_call(
+                FUNC_CYPHER_VECTOR_OP,
+                "cypher_vector_op",
+                vec![lit_text(op_name), args.remove(0)],
+            ))
         }
         _ => {
             let lowered = lower_args(arguments, scope)?;

@@ -247,3 +247,71 @@ fn fts_v2_json_field_indexing_on_owned_and_adopted_graphs() {
     assert_eq!(adopted_hits.len(), 1);
     assert_eq!(adopted_hits[0].id, 1);
 }
+
+#[test]
+fn vector_operators_and_functions_wired_to_core_vector() {
+    let (_db, conn) = open_mem_graph(false);
+    conn.create_owned_graph("vec", true)
+        .expect("create vec graph");
+    conn.execute_cypher(
+        "vec",
+        "CREATE (:Item {name: 'a', emb: [1.0, 0.0, 0.0]}), \
+                (:Item {name: 'b', emb: [0.0, 1.0, 0.0]}), \
+                (:Item {name: 'c', emb: [0.9, 0.1, 0.0]})",
+    )
+    .expect("seed items");
+
+    let ranked = conn
+        .execute_cypher(
+            "vec",
+            "MATCH (i:Item) RETURN i.name ORDER BY i.emb::vector(3) <=> [1.0, 0.0, 0.0]::vector(3) ASC",
+        )
+        .expect("rank by cosine distance");
+    let names: Vec<String> = ranked
+        .iter()
+        .map(|r| match &r[0] {
+            turso_core::Value::Text(s) => s.as_str().to_owned(),
+            other => panic!("expected text, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(names, vec!["a", "c", "b"]);
+
+    let scalars = conn
+        .execute_cypher(
+            "vec",
+            "RETURN vector_similarity([1.0, 0.0], [1.0, 0.0]), \
+                    vector_distance([0.0, 0.0], [3.0, 4.0]), \
+                    vector_dot([2.0, 3.0], [4.0, 5.0]), \
+                    [1, 2, 3]::vector <#> [1, 2, 4]::vector, \
+                    vector_dims('[1,2,3]'), \
+                    subvector('[1,2,3,4,5,6]', 2, 4), \
+                    l1_distance('[1,2,3]', '[1,2,4]')",
+        )
+        .expect("eval scalar vector functions");
+    assert_eq!(scalars.len(), 1);
+    let row = &scalars[0];
+    let as_f64 = |v: &turso_core::Value| match v {
+        turso_core::Value::Numeric(turso_core::Numeric::Float(f)) => f64::from(*f),
+        turso_core::Value::Numeric(turso_core::Numeric::Integer(i)) => *i as f64,
+        other => panic!("expected numeric, got {other:?}"),
+    };
+    assert!((as_f64(&row[0]) - 1.0).abs() < 1e-5);
+    assert!((as_f64(&row[1]) - 5.0).abs() < 1e-4);
+    assert!((as_f64(&row[2]) - 23.0).abs() < 1e-4);
+    assert!((as_f64(&row[3]) - (-17.0)).abs() < 1e-4);
+    assert_eq!(row[4], turso_core::Value::from_i64(3));
+    assert_eq!(row[5], turso_core::Value::build_text("[2,3,4,5]"));
+    assert!((as_f64(&row[6]) - 1.0).abs() < 1e-5);
+
+    let elemwise = conn
+        .execute_cypher(
+            "vec",
+            "RETURN vector_extract([1, 2, 3]::vector + [4, 5, 6]::vector), \
+                    vector_extract([4, 5, 6]::vector - [1, 2, 3]::vector), \
+                    vector_extract([1, 2, 3]::vector * [2, 3, 4]::vector)",
+        )
+        .expect("element-wise vector arithmetic");
+    assert_eq!(elemwise[0][0], turso_core::Value::build_text("[5,7,9]"));
+    assert_eq!(elemwise[0][1], turso_core::Value::build_text("[3,3,3]"));
+    assert_eq!(elemwise[0][2], turso_core::Value::build_text("[2,6,12]"));
+}

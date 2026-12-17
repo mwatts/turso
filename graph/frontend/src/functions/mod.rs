@@ -74,8 +74,9 @@ pub(crate) const FUNC_CYPHER_IN: FunctionId = FunctionId(39);
 pub(crate) const FUNC_CYPHER_SPECIAL_FLOAT: FunctionId = FunctionId(40);
 pub(crate) const FUNC_CYPHER_MUL: FunctionId = FunctionId(41);
 pub(crate) const FUNC_CYPHER_LIMIT_INT: FunctionId = FunctionId(42);
+pub(crate) const FUNC_CYPHER_VECTOR_OP: FunctionId = FunctionId(43);
 
-pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 42] = [
+pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 43] = [
     CypherFuncSpec {
         id: FUNC_DURATION_MAKE,
         name: "duration_make",
@@ -412,6 +413,14 @@ pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 42] = [
         strict: false,
         leakproof: false,
     },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_VECTOR_OP,
+        name: "cypher_vector_op",
+        arity: FunctionArity::Variadic,
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
 ];
 
 pub(crate) fn spec_by_id(id: FunctionId) -> Option<&'static CypherFuncSpec> {
@@ -463,6 +472,7 @@ pub(crate) fn eval_function(id: FunctionId, args: &[Value]) -> Result<Value> {
         FUNC_CYPHER_SPECIAL_FLOAT => stats::cypher_special_float(args),
         FUNC_CYPHER_MUL => cypher_ops::cypher_mul(args),
         FUNC_CYPHER_LIMIT_INT => cypher_ops::cypher_limit_int(args),
+        FUNC_CYPHER_VECTOR_OP => stats::cypher_vector_op(args),
         other => Err(crate::error::cypher_limbo_error(
             crate::error::STATUS_INTERNAL_ERROR,
             format!("unknown graph function id {}", other.0),

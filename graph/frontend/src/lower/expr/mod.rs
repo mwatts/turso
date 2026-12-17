@@ -362,6 +362,10 @@ pub(crate) fn lower_expr(expr: &Expression, scope: &mut ExprScope<'_>) -> Result
         } => lower_quantifier(*kind, &variable.value, &list.value, &predicate.value, scope),
         Expression::Cast { operand, type_name } => {
             let inner = lower_expr(&operand.value, scope)?;
+            let ty_lc = type_name.value.to_ascii_lowercase();
+            if matches!(ty_lc.as_str(), "vector" | "halfvec" | "sparsevec") {
+                return Ok(fn_call("vector", vec![inner]));
+            }
             Ok(Box::new(ast::Expr::Cast {
                 expr: inner,
                 type_name: Some(ast::Type {

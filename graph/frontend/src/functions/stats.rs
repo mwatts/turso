@@ -254,3 +254,82 @@ fn extract_json_numbers(arr_val: &Value) -> Result<Vec<f64>> {
     }
     Ok(out)
 }
+
+/// Evaluates supplementary vector operations (`l1_distance`, `dims`, `norm`,
+/// `l2_normalize`, `binary_quantize`) on JSON array strings or Turso native
+/// `core/vector` blobs via `turso_core::vector::parse_vector`.
+pub(super) fn cypher_vector_op(args: &[Value]) -> Result<Value> {
+    let Some(Value::Text(op)) = args.first() else {
+        return Ok(Value::Null);
+    };
+    let Some(a_val) = args.get(1) else {
+        return Ok(Value::Null);
+    };
+    if matches!(a_val, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let vec_a = turso_core::vector::parse_vector(a_val, None)?;
+    let a = vector_to_f64s(vec_a)?;
+    match op.as_str() {
+        "dims" => Ok(Value::from_i64(a.len() as i64)),
+        "norm" => {
+            let sq_sum: f64 = a.iter().map(|x| x * x).sum();
+            Ok(Value::from_f64(sq_sum.sqrt()))
+        }
+        "l2_normalize" => {
+            let norm: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let normalized: Vec<f32> = if norm == 0.0 {
+                a.iter().map(|&x| x as f32).collect()
+            } else {
+                a.iter().map(|&x| (x / norm) as f32).collect()
+            };
+            let json = serde_json::to_string(&normalized).unwrap_or_else(|_| "[]".to_owned());
+            Ok(Value::build_text(json))
+        }
+        "binary_quantize" => {
+            let bits: String = a.iter().map(|&x| if x > 0.0 { '1' } else { '0' }).collect();
+            Ok(Value::build_text(bits))
+        }
+        "l1_distance" => {
+            let Some(b_val) = args.get(2) else {
+                return Ok(Value::Null);
+            };
+            if matches!(b_val, Value::Null) {
+                return Ok(Value::Null);
+            }
+            let vec_b = turso_core::vector::parse_vector(b_val, None)?;
+            let b = vector_to_f64s(vec_b)?;
+            if a.len() != b.len() {
+                return Err(cypher_limbo_error(
+                    STATUS_DATA_EXCEPTION,
+                    format!("vector dimension mismatch: {} vs {}", a.len(), b.len()),
+                ));
+            }
+            let dist: f64 = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).sum();
+            Ok(Value::from_f64(dist))
+        }
+        other => Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            format!("unsupported vector operation `{other}`"),
+        )),
+    }
+}
+
+fn vector_to_f64s(v: turso_core::vector::vector_types::Vector<'_>) -> Result<Vec<f64>> {
+    use turso_core::vector::vector_types::VectorType;
+    match v.vector_type {
+        VectorType::Float32Dense => Ok(v.as_f32_slice().iter().map(|&x| f64::from(x)).collect()),
+        VectorType::Float64Dense => Ok(v.as_f64_slice().to_vec()),
+        _ => {
+            let converted = turso_core::vector::operations::convert::vector_convert(
+                v,
+                VectorType::Float32Dense,
+            )?;
+            Ok(converted
+                .as_f32_slice()
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect())
+        }
+    }
+}

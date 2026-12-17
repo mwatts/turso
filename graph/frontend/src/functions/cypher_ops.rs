@@ -105,6 +105,7 @@ pub(super) fn cypher_add(args: &[Value]) -> Result<Value> {
                 b.as_str()
             )))
         }
+        (Value::Blob(_), Value::Blob(_)) => try_vector_elemwise(left, right, |a, b| a + b),
         _ => Err(cypher_limbo_error(
             STATUS_DATA_EXCEPTION,
             "incompatible operand types for +",
@@ -138,6 +139,7 @@ pub(super) fn cypher_sub(args: &[Value]) -> Result<Value> {
                 "incompatible operand types for -",
             ))
         }
+        (Value::Blob(_), Value::Blob(_)) => try_vector_elemwise(left, right, |a, b| a - b),
         _ => Err(cypher_limbo_error(
             STATUS_DATA_EXCEPTION,
             "incompatible operand types for -",
@@ -235,11 +237,39 @@ pub(super) fn cypher_mul(args: &[Value]) -> Result<Value> {
                 "incompatible operand types for *",
             ))
         }
+        (Value::Blob(_), Value::Blob(_)) => try_vector_elemwise(left, right, |a, b| a * b),
         _ => Err(cypher_limbo_error(
             STATUS_DATA_EXCEPTION,
             "incompatible operand types for *",
         )),
     }
+}
+
+fn try_vector_elemwise(left: &Value, right: &Value, op: impl Fn(f32, f32) -> f32) -> Result<Value> {
+    use turso_core::vector::vector_types::VectorType;
+    let va = turso_core::vector::operations::convert::vector_convert(
+        turso_core::vector::parse_vector(left, None)?,
+        VectorType::Float32Dense,
+    )?;
+    let vb = turso_core::vector::operations::convert::vector_convert(
+        turso_core::vector::parse_vector(right, None)?,
+        VectorType::Float32Dense,
+    )?;
+    let sa = va.as_f32_slice();
+    let sb = vb.as_f32_slice();
+    if sa.len() != sb.len() {
+        return Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            format!("vector dimension mismatch: {} vs {}", sa.len(), sb.len()),
+        ));
+    }
+    let out: Vec<f32> = sa.iter().zip(sb.iter()).map(|(&a, &b)| op(a, b)).collect();
+    let text = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_owned());
+    let vec_out =
+        turso_core::vector::operations::text::vector_from_text(VectorType::Float32Dense, &text)?;
+    Ok(turso_core::vector::operations::serialize::vector_serialize(
+        vec_out,
+    )?)
 }
 
 pub(super) fn cypher_limit_int(args: &[Value]) -> Result<Value> {

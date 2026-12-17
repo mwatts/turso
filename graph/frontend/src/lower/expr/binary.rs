@@ -197,6 +197,21 @@ pub(super) fn lower_binary(
             let r = lower_expr(right, scope)?;
             Ok(scope.cypher_call(FUNC_CYPHER_IN, "cypher_in", vec![l, r]))
         }
+        BinaryOperator::VectorL2 => {
+            let l = fn_call("vector", vec![lower_expr(left, scope)?]);
+            let r = fn_call("vector", vec![lower_expr(right, scope)?]);
+            Ok(fn_call("vector_distance_l2", vec![l, r]))
+        }
+        BinaryOperator::VectorCosine => {
+            let l = fn_call("vector", vec![lower_expr(left, scope)?]);
+            let r = fn_call("vector", vec![lower_expr(right, scope)?]);
+            Ok(fn_call("vector_distance_cos", vec![l, r]))
+        }
+        BinaryOperator::VectorInnerProduct => {
+            let l = fn_call("vector", vec![lower_expr(left, scope)?]);
+            let r = fn_call("vector", vec![lower_expr(right, scope)?]);
+            Ok(fn_call("vector_distance_dot", vec![l, r]))
+        }
         BinaryOperator::JsonGet
         | BinaryOperator::JsonGetText
         | BinaryOperator::JsonPath
@@ -226,9 +241,6 @@ pub(super) fn lower_binary(
                 vec![lit_text(op_str), lhs, rhs],
             ))
         }
-        other => Err(Error::not_supported(format!(
-            "binary operator `{other:?}` not yet supported in direct AST compiler"
-        ))),
     }
 }
 
