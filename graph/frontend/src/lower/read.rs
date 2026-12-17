@@ -21,7 +21,7 @@ use turso_graph_ir::RoleCardinality;
 
 use crate::error::{Error, Result};
 use crate::lower::ast_builder::{
-    and_all, bin, cte, exists, fn_call, fn_call_star, join_cross, join_inner, join_left,
+    and_all, bin, cte, exists, fn_call, fn_call_star, is_null, join_cross, join_inner, join_left,
     json_path_literal, lateral_subquery, lit_int, lit_text, name, one_select, or_all, qual,
     result_col, select_from_one, sorted_col, subquery, table_call, table_ref,
 };
@@ -373,6 +373,19 @@ impl<'a> StageBuilder<'a> {
                     ),
                 ));
             }
+            let mut null_checks = Vec::new();
+            if optional {
+                for n in &path_nodes {
+                    null_checks.push(is_null(n.clone()));
+                }
+                for r in &path_rels {
+                    null_checks.push(is_null(r.clone()));
+                }
+                if let Some(h) = &vlp_hops {
+                    null_checks.push(is_null(h.clone()));
+                }
+            }
+            let null_guard = or_all(null_checks);
             let hops_expr = vlp_hops.unwrap_or_else(|| lit_int(path_rels.len() as i64));
             let rels_expr = vlp_rels_json.unwrap_or_else(|| fn_call("json_array", path_rels));
             let nodes_expr = fn_call("json_array", path_nodes);
@@ -382,6 +395,7 @@ impl<'a> StageBuilder<'a> {
                     nodes_expr,
                     rels_expr,
                     hops_expr,
+                    null_guard,
                 },
             );
         }
@@ -1690,6 +1704,78 @@ impl<'a> StageBuilder<'a> {
         proj: &ProjectionClause,
         export_entities: bool,
     ) -> Result<LoweredBranch> {
+        // SQLite forbids aggregate functions (e.g. `collect()` -> `json_group_array()`)
+        // inside a subquery's `FROM json_each(...)` (e.g. `ANY(x IN collect(...) WHERE ...)`).
+        // Lift such aggregates into a pre-aggregation CTE via `lower_with`.
+        let mut extracted_aggs: Vec<(String, Spanned<Expression>)> = Vec::new();
+        let mut rewritten_items = Vec::with_capacity(proj.items.len());
+        for item in &proj.items {
+            match item {
+                ProjectionItem::All(span) => rewritten_items.push(ProjectionItem::All(*span)),
+                ProjectionItem::Expression { expression, alias } => {
+                    let mut seq = extracted_aggs.len();
+                    let new_expr = lift_aggs_from_json_each(
+                        &expression.value,
+                        expression.span,
+                        &mut seq,
+                        &mut extracted_aggs,
+                    );
+                    rewritten_items.push(ProjectionItem::Expression {
+                        expression: Spanned::new(new_expr, expression.span),
+                        alias: alias.clone(),
+                    });
+                }
+            }
+        }
+        let lifted_proj = if !extracted_aggs.is_empty() {
+            let mut pre_items = Vec::new();
+            let mut referenced_vars = Vec::new();
+            for item in &rewritten_items {
+                if let ProjectionItem::Expression { expression, .. } = item {
+                    collect_expr_vars(&expression.value, &mut referenced_vars);
+                }
+            }
+            for sort in &proj.order_by {
+                collect_expr_vars(&sort.expression.value, &mut referenced_vars);
+            }
+            let extracted_names: Vec<&str> =
+                extracted_aggs.iter().map(|(n, _)| n.as_str()).collect();
+            let sp = extracted_aggs[0].1.span;
+            for var_name in referenced_vars {
+                if !extracted_names.contains(&var_name.as_str())
+                    && self.scope.vars.contains_key(&var_name)
+                {
+                    pre_items.push(ProjectionItem::Expression {
+                        expression: Spanned::new(Expression::Variable(var_name.clone()), sp),
+                        alias: Some(Spanned::new(var_name, sp)),
+                    });
+                }
+            }
+            for (agg_name, agg_expr) in extracted_aggs {
+                let agg_sp = agg_expr.span;
+                pre_items.push(ProjectionItem::Expression {
+                    expression: agg_expr,
+                    alias: Some(Spanned::new(agg_name, agg_sp)),
+                });
+            }
+            let pre_with = ProjectionClause {
+                distinct: false,
+                items: pre_items,
+                predicate: None,
+                order_by: Vec::new(),
+                skip: None,
+                limit: None,
+            };
+            self.lower_with(&pre_with)?;
+            Some(ProjectionClause {
+                items: rewritten_items,
+                ..proj.clone()
+            })
+        } else {
+            None
+        };
+        let proj = lifted_proj.as_ref().unwrap_or(proj);
+
         let mut columns = Vec::new();
         let mut col_names = Vec::new();
         let mut result_types = Vec::new();
@@ -1998,6 +2084,138 @@ fn lower_branch_with_vars(
     *shared_params = stage.scope.params;
     *shared_param_order = stage.scope.param_order;
     result
+}
+
+fn lift_aggs_from_json_each(
+    expr: &Expression,
+    span: turso_graph_cypher::Span,
+    seq: &mut usize,
+    extracted: &mut Vec<(String, Spanned<Expression>)>,
+) -> Expression {
+    match expr {
+        Expression::Quantifier {
+            kind,
+            variable,
+            list,
+            predicate,
+        } => {
+            let new_list = if contains_aggregate(&list.value) {
+                let name = format!("_jagg{}", *seq);
+                *seq += 1;
+                extracted.push((name.clone(), (**list).clone()));
+                Box::new(Spanned::new(Expression::Variable(name), list.span))
+            } else {
+                Box::new(Spanned::new(
+                    lift_aggs_from_json_each(&list.value, list.span, seq, extracted),
+                    list.span,
+                ))
+            };
+            Expression::Quantifier {
+                kind: *kind,
+                variable: variable.clone(),
+                list: new_list,
+                predicate: predicate.clone(),
+            }
+        }
+        Expression::ListComprehension {
+            variable,
+            list,
+            predicate,
+            map,
+        } => {
+            let new_list = if contains_aggregate(&list.value) {
+                let name = format!("_jagg{}", *seq);
+                *seq += 1;
+                extracted.push((name.clone(), (**list).clone()));
+                Box::new(Spanned::new(Expression::Variable(name), list.span))
+            } else {
+                Box::new(Spanned::new(
+                    lift_aggs_from_json_each(&list.value, list.span, seq, extracted),
+                    list.span,
+                ))
+            };
+            Expression::ListComprehension {
+                variable: variable.clone(),
+                list: new_list,
+                predicate: predicate.clone(),
+                map: map.clone(),
+            }
+        }
+        Expression::Binary {
+            left,
+            operator,
+            right,
+        } => {
+            let new_left = Box::new(Spanned::new(
+                lift_aggs_from_json_each(&left.value, left.span, seq, extracted),
+                left.span,
+            ));
+            let new_right = if matches!(operator, turso_graph_cypher::BinaryOperator::In)
+                && contains_aggregate(&right.value)
+            {
+                let name = format!("_jagg{}", *seq);
+                *seq += 1;
+                extracted.push((name.clone(), (**right).clone()));
+                Box::new(Spanned::new(Expression::Variable(name), right.span))
+            } else {
+                Box::new(Spanned::new(
+                    lift_aggs_from_json_each(&right.value, right.span, seq, extracted),
+                    right.span,
+                ))
+            };
+            Expression::Binary {
+                left: new_left,
+                operator: *operator,
+                right: new_right,
+            }
+        }
+        Expression::Unary { operator, operand } => Expression::Unary {
+            operator: *operator,
+            operand: Box::new(Spanned::new(
+                lift_aggs_from_json_each(&operand.value, operand.span, seq, extracted),
+                operand.span,
+            )),
+        },
+        Expression::Index { base, index } => {
+            let new_base = if contains_aggregate(&base.value) {
+                let name = format!("_jagg{}", *seq);
+                *seq += 1;
+                extracted.push((name.clone(), (**base).clone()));
+                Box::new(Spanned::new(Expression::Variable(name), base.span))
+            } else {
+                Box::new(Spanned::new(
+                    lift_aggs_from_json_each(&base.value, base.span, seq, extracted),
+                    base.span,
+                ))
+            };
+            Expression::Index {
+                base: new_base,
+                index: index.clone(),
+            }
+        }
+        Expression::Slice { base, from, to } => {
+            let new_base = if contains_aggregate(&base.value) {
+                let name = format!("_jagg{}", *seq);
+                *seq += 1;
+                extracted.push((name.clone(), (**base).clone()));
+                Box::new(Spanned::new(Expression::Variable(name), base.span))
+            } else {
+                Box::new(Spanned::new(
+                    lift_aggs_from_json_each(&base.value, base.span, seq, extracted),
+                    base.span,
+                ))
+            };
+            Expression::Slice {
+                base: new_base,
+                from: from.clone(),
+                to: to.clone(),
+            }
+        }
+        other => {
+            let _ = span;
+            other.clone()
+        }
+    }
 }
 
 fn collect_expr_vars(expr: &Expression, out: &mut Vec<String>) {

@@ -564,15 +564,13 @@ fn execute_case(
 struct GraphCounters {
     nodes: i64,
     relationships: i64,
-    properties: i64,
-    labels: i64,
+    properties: std::collections::BTreeMap<(char, i64, String), String>,
+    labels: std::collections::BTreeSet<String>,
 }
 
-/// Counts nodes, relationships, and non-null property cells in the shared
-/// fixture tables. Property counts include residual SQL columns (name/age /
-/// cyprop_*) plus Cell-rail rows in node_props/edge_props. Labels are not
-/// physically stored as Cypher ±labels, so those expectations cannot be
-/// verified against the junction alone.
+/// Snapshots node/edge counts, per-entity property key/value maps, and
+/// distinct label names so in-place property overwrites count as both
+/// `+properties` and `-properties` per openCypher TCK side-effect rules.
 fn graph_counters(
     connection: &std::sync::Arc<turso_core::Connection>,
     labels_table: &str,
@@ -591,19 +589,47 @@ fn graph_counters(
     let gid = graph.get() as i64;
     let nodes_tbl = turso_graph_frontend::owned_nodes_table(gid);
     let edges_tbl = turso_graph_frontend::owned_edges_table(gid);
-    let node_props = count(&format!(
-        "SELECT coalesce(sum((SELECT count(*) FROM json_each(json(props)))), 0) FROM \"{nodes_tbl}\""
-    ))?;
-    let edge_props = count(&format!(
-        "SELECT coalesce(sum((SELECT count(*) FROM json_each(json(props)))), 0) FROM \"{edges_tbl}\""
-    ))?;
+
+    let mut properties = std::collections::BTreeMap::new();
+    for (kind, tbl) in [('n', nodes_tbl.as_str()), ('e', edges_tbl.as_str())] {
+        let rows = connection
+            .prepare_internal(format!("SELECT id, json(props) FROM \"{tbl}\""))
+            .and_then(|mut stmt| stmt.run_collect_rows())
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let (Some(Value::Numeric(Numeric::Integer(id))), Some(Value::Text(props_txt))) =
+                (row.first(), row.get(1))
+            else {
+                continue;
+            };
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_str::<serde_json::Value>(props_txt.as_str())
+            {
+                for (k, v) in map {
+                    if !v.is_null() {
+                        properties.insert((kind, *id, k), v.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut labels = std::collections::BTreeSet::new();
+    let lrows = connection
+        .prepare_internal(format!("SELECT DISTINCT label FROM \"{labels_table}\""))
+        .and_then(|mut stmt| stmt.run_collect_rows())
+        .map_err(|error| error.to_string())?;
+    for row in lrows {
+        if let Some(Value::Text(lbl)) = row.first() {
+            labels.insert(lbl.as_str().to_owned());
+        }
+    }
+
     Ok(GraphCounters {
         nodes: count(&format!("SELECT count(*) FROM \"{nodes_tbl}\""))?,
         relationships: count(&format!("SELECT count(*) FROM \"{edges_tbl}\""))?,
-        properties: node_props + edge_props,
-        labels: count(&format!(
-            "SELECT count(DISTINCT label) FROM \"{labels_table}\""
-        ))?,
+        properties,
+        labels,
     })
 }
 
@@ -624,6 +650,26 @@ fn compare_side_effects(
             (removed.to_owned(), (-delta).max(0)),
         ]
     };
+    let mut added_props = 0_i64;
+    let mut removed_props = 0_i64;
+    for (k, v_after) in &after.properties {
+        match before.properties.get(k) {
+            None => added_props += 1,
+            Some(v_before) if v_before != v_after => {
+                added_props += 1;
+                removed_props += 1;
+            }
+            _ => {}
+        }
+    }
+    for k in before.properties.keys() {
+        if !after.properties.contains_key(k) {
+            removed_props += 1;
+        }
+    }
+    let added_labels = after.labels.difference(&before.labels).count() as i64;
+    let removed_labels = before.labels.difference(&after.labels).count() as i64;
+
     for (key, value) in diff("+nodes", "-nodes", after.nodes - before.nodes)
         .into_iter()
         .chain(diff(
@@ -631,12 +677,12 @@ fn compare_side_effects(
             "-relationships",
             after.relationships - before.relationships,
         ))
-        .chain(diff(
-            "+properties",
-            "-properties",
-            after.properties - before.properties,
-        ))
-        .chain(diff("+labels", "-labels", after.labels - before.labels))
+        .chain([
+            ("+properties".to_owned(), added_props),
+            ("-properties".to_owned(), removed_props),
+            ("+labels".to_owned(), added_labels),
+            ("-labels".to_owned(), removed_labels),
+        ])
     {
         observed.insert(key, value);
     }

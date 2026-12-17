@@ -279,6 +279,13 @@ fn eval_mutation_with(
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+enum TargetVarKind {
+    Node,
+    Edge,
+    Path,
+}
+
 fn match_binding_rows(
     conn: &Arc<Connection>,
     graph: &RegisteredGraph,
@@ -287,25 +294,32 @@ fn match_binding_rows(
     params: &Parameters,
     options: LowerOptions,
 ) -> Result<Vec<HashMap<String, BoundValue>>> {
-    let mut target_vars: Vec<(String, bool)> = Vec::new();
+    let mut target_vars: Vec<(String, TargetVarKind)> = Vec::new();
     for elem in &clause.paths.elements {
         match elem {
             PatternElement::Path(path) => collect_path_vars(path, &mut target_vars),
             PatternElement::Roles(roles) => collect_role_vars(roles, &mut target_vars),
         }
     }
-    if target_vars.is_empty() {
-        return Ok(incoming.to_vec());
-    }
     let synthetic_return = ProjectionClause {
         distinct: false,
-        items: target_vars
-            .iter()
-            .map(|(v, _)| turso_graph_cypher::ProjectionItem::Expression {
-                expression: Spanned::new(Expression::Variable(v.clone()), clause.paths.span),
-                alias: Some(Spanned::new(v.clone(), clause.paths.span)),
-            })
-            .collect(),
+        items: if target_vars.is_empty() {
+            vec![turso_graph_cypher::ProjectionItem::Expression {
+                expression: Spanned::new(
+                    Expression::Literal(Literal::Integer(1)),
+                    clause.paths.span,
+                ),
+                alias: Some(Spanned::new("_ok".to_owned(), clause.paths.span)),
+            }]
+        } else {
+            target_vars
+                .iter()
+                .map(|(v, _)| turso_graph_cypher::ProjectionItem::Expression {
+                    expression: Spanned::new(Expression::Variable(v.clone()), clause.paths.span),
+                    alias: Some(Spanned::new(v.clone(), clause.paths.span)),
+                })
+                .collect()
+        },
         predicate: None,
         order_by: Vec::new(),
         skip: None,
@@ -326,20 +340,26 @@ fn match_binding_rows(
 
     let mut out = Vec::new();
     for base in incoming {
+        if target_vars.is_empty() {
+            if !matched_rows.is_empty() || clause.optional {
+                out.push(base.clone());
+            }
+            continue;
+        }
         let mut matched_any = false;
         for row in &matched_rows {
             let mut merged = base.clone();
             let mut compatible = true;
-            for ((var_name, is_edge), value) in target_vars.iter().zip(row.iter()) {
-                let entity = match value {
-                    Value::Numeric(Numeric::Integer(id)) => {
-                        if *is_edge {
-                            BoundValue::Edge(*id)
-                        } else {
-                            BoundValue::Node(*id)
-                        }
+            for ((var_name, kind), value) in target_vars.iter().zip(row.iter()) {
+                let entity = match (kind, value) {
+                    (TargetVarKind::Node, Value::Numeric(Numeric::Integer(id))) => {
+                        BoundValue::Node(*id)
                     }
-                    Value::Null if clause.optional => BoundValue::Scalar(Value::Null),
+                    (TargetVarKind::Edge, Value::Numeric(Numeric::Integer(id))) => {
+                        BoundValue::Edge(*id)
+                    }
+                    (TargetVarKind::Path, v) => BoundValue::Scalar(v.clone()),
+                    (_, Value::Null) if clause.optional => BoundValue::Scalar(Value::Null),
                     _ => {
                         compatible = false;
                         break;
@@ -349,6 +369,7 @@ fn match_binding_rows(
                     let same = match (existing, &entity) {
                         (BoundValue::Node(a), BoundValue::Node(b))
                         | (BoundValue::Edge(a), BoundValue::Edge(b)) => a == b,
+                        (BoundValue::Scalar(a), BoundValue::Scalar(b)) => a == b,
                         _ => false,
                     };
                     if !same {
@@ -407,6 +428,8 @@ fn create_path(
     params: &Parameters,
 ) -> Result<()> {
     let mut prev_id = ensure_node_for_create(conn, graph, graph_id, &path.start, binding, params)?;
+    let mut path_nodes = vec![prev_id];
+    let mut path_rels = Vec::new();
     for (rel, next_pat) in &path.steps {
         let next_id = ensure_node_for_create(conn, graph, graph_id, next_pat, binding, params)?;
         let (src, dst) = match rel.direction {
@@ -417,7 +440,20 @@ fn create_path(
         if let Some(var) = &rel.variable {
             binding.insert(var.value.clone(), BoundValue::Edge(edge_id));
         }
+        path_nodes.push(next_id);
+        path_rels.push(edge_id);
         prev_id = next_id;
+    }
+    if let Some(pvar) = &path.variable {
+        let path_json = serde_json::json!({
+            "nodes": path_nodes,
+            "relationships": path_rels,
+        })
+        .to_string();
+        binding.insert(
+            pvar.value.clone(),
+            BoundValue::Scalar(Value::build_text(path_json)),
+        );
     }
     Ok(())
 }
@@ -514,10 +550,14 @@ fn exec_merge(
     params: &Parameters,
     options: LowerOptions,
 ) -> Result<()> {
+    // Resolve property map expressions against `binding` (e.g. `MERGE (c:City {name: person.bornIn})`)
+    // before running the existence probe so outer bound variables are materialized as literals.
+    let resolved_elem =
+        resolve_pattern_elem_props(conn, graph, graph_id, &clause.path, binding, params)?;
     let probe_match = MatchClause {
         optional: false,
         paths: turso_graph_cypher::Pattern {
-            elements: vec![clause.path.clone()],
+            elements: vec![resolved_elem],
             span: clause.path.span(),
         },
         predicate: None,
@@ -1780,36 +1820,108 @@ fn exprs_structurally_equal(a: &Expression, b: &Expression) -> bool {
     }
 }
 
-fn collect_path_vars(path: &PathPattern, out: &mut Vec<(String, bool)>) {
+fn resolve_pattern_elem_props(
+    conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
+    graph_id: i64,
+    elem: &PatternElement,
+    binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
+) -> Result<PatternElement> {
+    if binding.is_empty() {
+        return Ok(elem.clone());
+    }
+    let eval_props = |props: &[(Spanned<String>, Spanned<Expression>)]| -> Result<Vec<(Spanned<String>, Spanned<Expression>)>> {
+        let mut out = Vec::with_capacity(props.len());
+        for (k, v) in props {
+            let val = eval_scalar_expr(conn, graph, graph_id, &v.value, binding, params)?;
+            let lit = core_value_to_cypher_expr(&val);
+            out.push((k.clone(), Spanned::new(lit, v.span)));
+        }
+        Ok(out)
+    };
+    match elem {
+        PatternElement::Path(path) => {
+            let mut start = path.start.clone();
+            if !start.properties.is_empty() {
+                start.properties = eval_props(&start.properties)?;
+            }
+            let mut steps = Vec::with_capacity(path.steps.len());
+            for (rel, node) in &path.steps {
+                let mut rel_c = rel.clone();
+                if !rel_c.properties.is_empty() {
+                    rel_c.properties = eval_props(&rel_c.properties)?;
+                }
+                let mut node_c = node.clone();
+                if !node_c.properties.is_empty() {
+                    node_c.properties = eval_props(&node_c.properties)?;
+                }
+                steps.push((rel_c, node_c));
+            }
+            Ok(PatternElement::Path(PathPattern {
+                variable: path.variable.clone(),
+                start,
+                steps,
+                span: path.span,
+            }))
+        }
+        PatternElement::Roles(roles) => {
+            let mut roles_c = roles.clone();
+            if !roles_c.properties.is_empty() {
+                roles_c.properties = eval_props(&roles_c.properties)?;
+            }
+            Ok(PatternElement::Roles(roles_c))
+        }
+    }
+}
+
+fn core_value_to_cypher_expr(val: &Value) -> Expression {
+    match val {
+        Value::Null => Expression::Literal(Literal::Null),
+        Value::Numeric(Numeric::Integer(i)) => Expression::Literal(Literal::Integer(*i)),
+        Value::Numeric(Numeric::Float(f)) => Expression::Literal(Literal::Real(f64::from(*f))),
+        Value::Text(t) => Expression::Literal(Literal::Text(t.as_str().to_owned())),
+        Value::Blob(b) => {
+            Expression::Literal(Literal::Text(String::from_utf8_lossy(b).into_owned()))
+        }
+    }
+}
+
+fn collect_path_vars(path: &PathPattern, out: &mut Vec<(String, TargetVarKind)>) {
+    if let Some(pv) = &path.variable {
+        if !out.iter().any(|(name, _)| name == &pv.value) {
+            out.push((pv.value.clone(), TargetVarKind::Path));
+        }
+    }
     if let Some(v) = &path.start.variable {
         if !out.iter().any(|(name, _)| name == &v.value) {
-            out.push((v.value.clone(), false));
+            out.push((v.value.clone(), TargetVarKind::Node));
         }
     }
     for (rel, node) in &path.steps {
         if let Some(rv) = &rel.variable {
             if !out.iter().any(|(name, _)| name == &rv.value) {
-                out.push((rv.value.clone(), true));
+                out.push((rv.value.clone(), TargetVarKind::Edge));
             }
         }
         if let Some(nv) = &node.variable {
             if !out.iter().any(|(name, _)| name == &nv.value) {
-                out.push((nv.value.clone(), false));
+                out.push((nv.value.clone(), TargetVarKind::Node));
             }
         }
     }
 }
 
-fn collect_role_vars(roles: &RolePattern, out: &mut Vec<(String, bool)>) {
+fn collect_role_vars(roles: &RolePattern, out: &mut Vec<(String, TargetVarKind)>) {
     if let Some(rv) = &roles.variable {
         if !out.iter().any(|(name, _)| name == &rv.value) {
-            out.push((rv.value.clone(), true));
+            out.push((rv.value.clone(), TargetVarKind::Edge));
         }
     }
     for arg in &roles.roles {
         if let Expression::Variable(v) = &arg.player.value {
             if !out.iter().any(|(name, _)| name == v) {
-                out.push((v.clone(), false));
+                out.push((v.clone(), TargetVarKind::Node));
             }
         }
     }

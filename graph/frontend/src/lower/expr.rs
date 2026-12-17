@@ -67,6 +67,7 @@ pub(crate) enum VarBinding {
         nodes_expr: Box<ast::Expr>,
         rels_expr: Box<ast::Expr>,
         hops_expr: Box<ast::Expr>,
+        null_guard: Option<Box<ast::Expr>>,
     },
     /// Scalar / projected column (from `WITH`, `UNWIND`, `CALL`, or quantifier).
     Scalar { expr: Box<ast::Expr> },
@@ -459,16 +460,27 @@ fn lower_variable(var: &str, scope: &ExprScope<'_>) -> Result<Box<ast::Expr>> {
         Some(VarBinding::Path {
             nodes_expr,
             rels_expr,
+            null_guard,
             ..
-        }) => Ok(fn_call(
-            "json_object",
-            vec![
-                lit_text("nodes"),
-                fn_call("json", vec![nodes_expr.clone()]),
-                lit_text("relationships"),
-                fn_call("json", vec![rels_expr.clone()]),
-            ],
-        )),
+        }) => {
+            let obj = fn_call(
+                "json_object",
+                vec![
+                    lit_text("nodes"),
+                    fn_call("json", vec![nodes_expr.clone()]),
+                    lit_text("relationships"),
+                    fn_call("json", vec![rels_expr.clone()]),
+                ],
+            );
+            Ok(match null_guard {
+                Some(guard) => Box::new(ast::Expr::Case {
+                    base: None,
+                    when_then_pairs: vec![(guard.clone(), lit_null())],
+                    else_expr: Some(obj),
+                }),
+                None => obj,
+            })
+        }
         Some(VarBinding::Scalar { expr }) => Ok(expr.clone()),
         None => Ok(id(var)),
     }
@@ -1574,8 +1586,20 @@ fn lower_function(
                 .first()
                 .ok_or_else(|| Error::catalog("nodes() requires 1 argument"))?;
             if let Expression::Variable(var) = &arg.value {
-                if let Some(VarBinding::Path { nodes_expr, .. }) = scope.vars.get(var) {
-                    return Ok(nodes_expr.clone());
+                if let Some(VarBinding::Path {
+                    nodes_expr,
+                    null_guard,
+                    ..
+                }) = scope.vars.get(var)
+                {
+                    return Ok(match null_guard {
+                        Some(guard) => Box::new(ast::Expr::Case {
+                            base: None,
+                            when_then_pairs: vec![(guard.clone(), lit_null())],
+                            else_expr: Some(nodes_expr.clone()),
+                        }),
+                        None => nodes_expr.clone(),
+                    });
                 }
             }
             let p = lower_expr(&arg.value, scope)?;
@@ -1586,8 +1610,20 @@ fn lower_function(
                 .first()
                 .ok_or_else(|| Error::catalog("relationships() requires 1 argument"))?;
             if let Expression::Variable(var) = &arg.value {
-                if let Some(VarBinding::Path { rels_expr, .. }) = scope.vars.get(var) {
-                    return Ok(rels_expr.clone());
+                if let Some(VarBinding::Path {
+                    rels_expr,
+                    null_guard,
+                    ..
+                }) = scope.vars.get(var)
+                {
+                    return Ok(match null_guard {
+                        Some(guard) => Box::new(ast::Expr::Case {
+                            base: None,
+                            when_then_pairs: vec![(guard.clone(), lit_null())],
+                            else_expr: Some(rels_expr.clone()),
+                        }),
+                        None => rels_expr.clone(),
+                    });
                 }
             }
             let p = lower_expr(&arg.value, scope)?;
@@ -1601,8 +1637,20 @@ fn lower_function(
                 .first()
                 .ok_or_else(|| Error::catalog("length() requires 1 argument"))?;
             if let Expression::Variable(var) = &arg.value {
-                if let Some(VarBinding::Path { hops_expr, .. }) = scope.vars.get(var) {
-                    return Ok(hops_expr.clone());
+                if let Some(VarBinding::Path {
+                    hops_expr,
+                    null_guard,
+                    ..
+                }) = scope.vars.get(var)
+                {
+                    return Ok(match null_guard {
+                        Some(guard) => Box::new(ast::Expr::Case {
+                            base: None,
+                            when_then_pairs: vec![(guard.clone(), lit_null())],
+                            else_expr: Some(hops_expr.clone()),
+                        }),
+                        None => hops_expr.clone(),
+                    });
                 }
             }
             let v = lower_expr(&arg.value, scope)?;
@@ -1838,17 +1886,21 @@ fn safe_json_array_expr(expr: Box<ast::Expr>) -> Box<ast::Expr> {
 }
 
 /// Checks whether `expr` is a valid JSON text (flag 1) or JSONB blob (flag 8)
-/// representing a JSON array.
+/// representing a JSON array. Uses a guarded `CASE` so `json_type()` is never
+/// evaluated on non-JSON strings (which would raise `malformed JSON`).
 fn is_json_array_expr(expr: Box<ast::Expr>) -> Box<ast::Expr> {
-    bin(
-        fn_call("json_valid", vec![expr.clone(), lit_int(9)]),
-        ast::Operator::And,
-        bin(
-            fn_call("json_type", vec![expr]),
-            ast::Operator::Equals,
-            lit_text("array"),
-        ),
-    )
+    Box::new(ast::Expr::Case {
+        base: None,
+        when_then_pairs: vec![(
+            fn_call("json_valid", vec![expr.clone(), lit_int(9)]),
+            bin(
+                fn_call("json_type", vec![expr]),
+                ast::Operator::Equals,
+                lit_text("array"),
+            ),
+        )],
+        else_expr: Some(lit_int(0)),
+    })
 }
 
 fn validate_boolean_operand(expr: &Expression) -> Result<()> {
