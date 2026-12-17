@@ -280,6 +280,7 @@ fn walk_pattern_predicate(pair: Pair<'_, Rule>) -> Result<Expression, ParseError
     Ok(Expression::PatternPredicate {
         path: Box::new(PathPattern {
             variable: None,
+            shortest_path: None,
             start,
             steps,
             span,

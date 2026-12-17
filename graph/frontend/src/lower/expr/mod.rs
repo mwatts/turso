@@ -385,6 +385,7 @@ pub(crate) fn infer_expr_type(
                     turso_graph_ir::ValueType::Boolean
                 }
                 "startnode" | "endnode" => turso_graph_ir::ValueType::Node,
+                "shortestpath" | "shortest_path" => turso_graph_ir::ValueType::Path,
                 _ => turso_graph_ir::ValueType::Any,
             }
         }

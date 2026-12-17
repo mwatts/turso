@@ -21,8 +21,8 @@ use turso_core::{
 use turso_ext::ResultCode;
 use turso_graph_ir::{GraphId, NodeId, RelationshipTypeId, RoleId};
 use turso_graph_runtime::{
-    NeverCancelled, Path, TraversalCursor, TraversalLimits, TraversalOrder, TraversalRequest,
-    TraversalStep, Uniqueness,
+    all_shortest_paths, shortest_path_min_hops, NeverCancelled, Path, ShortestPathRequest,
+    TraversalCursor, TraversalLimits, TraversalOrder, TraversalRequest, TraversalStep, Uniqueness,
 };
 
 use crate::hooks::GraphSessionState;
@@ -48,6 +48,8 @@ const GRAPH_EXPAND_SCHEMA: &str = "CREATE TABLE graph_expand (\
     symmetric INTEGER HIDDEN, \
     min_hops INTEGER HIDDEN, \
     max_hops INTEGER HIDDEN, \
+    target_node INTEGER HIDDEN, \
+    mode INTEGER HIDDEN, \
     end_node INTEGER, \
     hops INTEGER, \
     path_nodes TEXT, \
@@ -310,6 +312,9 @@ struct GraphExpandCursor {
     attach_session: Option<Arc<GraphSessionState>>,
     graph: Option<Arc<turso_graph_runtime::Graph>>,
     cursor: Option<TraversalCursor>,
+    precomputed: Vec<Path>,
+    precomputed_pos: usize,
+    use_precomputed: bool,
     current: Option<Path>,
     rowid: i64,
 }
@@ -321,6 +326,9 @@ impl GraphExpandCursor {
             attach_session,
             graph: None,
             cursor: None,
+            precomputed: Vec::new(),
+            precomputed_pos: 0,
+            use_precomputed: false,
             current: None,
             rowid: 0,
         }
@@ -330,6 +338,9 @@ impl GraphExpandCursor {
         self.current = None;
         self.cursor = None;
         self.graph = None;
+        self.precomputed.clear();
+        self.precomputed_pos = 0;
+        self.use_precomputed = false;
         self.rowid = 0;
 
         let Some(graph_id_i64) = arg_i64(args.first()) else {
@@ -338,7 +349,6 @@ impl GraphExpandCursor {
         let Some(start_node_i64) = arg_i64(args.get(1)) else {
             return Ok(false);
         };
-        let rel_type = arg_i64(args.get(2)).filter(|&v| v > 0);
         let from_role = u32::try_from(arg_i64(args.get(3)).unwrap_or(1))
             .ok()
             .and_then(|v| RoleId::new(v).ok())
@@ -350,6 +360,8 @@ impl GraphExpandCursor {
         let symmetric = arg_i64(args.get(5)).unwrap_or(0) != 0;
         let min_hops = arg_i64(args.get(6)).unwrap_or(1).max(0) as u32;
         let max_hops = arg_i64(args.get(7)).unwrap_or(8).max(0) as u32;
+        let target_node_i64 = arg_i64(args.get(8));
+        let mode = arg_i64(args.get(9)).unwrap_or(0);
 
         let Ok(graph_id) = u64::try_from(graph_id_i64)
             .ok()
@@ -372,19 +384,55 @@ impl GraphExpandCursor {
         if !cached.graph.contains_node(start) {
             return Ok(false);
         }
-        let relationship_types = match rel_type {
-            Some(id) => {
-                let Ok(rt) = u32::try_from(id)
-                    .ok()
-                    .and_then(|v| RelationshipTypeId::new(v).ok())
-                    .ok_or(())
-                else {
-                    return Ok(false);
-                };
-                vec![rt]
-            }
-            None => Vec::new(),
+        let relationship_types = match resolve_rel_type_arg(args.get(2), &cached.rel_type_ids) {
+            Some(types) => types,
+            None => return Ok(false),
         };
+
+        // Shortest-path modes (`mode == 1`: single shortest path, `mode == 2`: all shortest paths).
+        if matches!(mode, 1 | 2) {
+            let Some(target_i64) = target_node_i64 else {
+                return Ok(false);
+            };
+            let Ok(target) = u64::try_from(target_i64)
+                .ok()
+                .and_then(|v| NodeId::new(v).ok())
+                .ok_or(())
+            else {
+                return Ok(false);
+            };
+            if !cached.graph.contains_node(target) {
+                return Ok(false);
+            }
+            let sp_req = ShortestPathRequest {
+                source: start,
+                target,
+                from_role,
+                to_role,
+                symmetric,
+                relationship_types,
+                max_hops,
+            };
+            let limits = TraversalLimits {
+                max_hops: max_hops.max(64),
+                ..TraversalLimits::default()
+            };
+            let paths = if mode == 1 {
+                shortest_path_min_hops(&cached.graph, &sp_req, min_hops, limits, &NeverCancelled)
+                    .map_err(|err| LimboError::InternalError(err.to_string()))?
+                    .into_iter()
+                    .collect()
+            } else {
+                all_shortest_paths(&cached.graph, &sp_req, min_hops, limits, &NeverCancelled)
+                    .map_err(|err| LimboError::InternalError(err.to_string()))?
+            };
+            self.graph = Some(cached.graph);
+            self.precomputed = paths;
+            self.precomputed_pos = 0;
+            self.use_precomputed = true;
+            return Ok(true);
+        }
+
         let request = TraversalRequest {
             start,
             relationship_types,
@@ -405,6 +453,9 @@ impl GraphExpandCursor {
     }
 
     fn step_yielding(&mut self) -> IOResultOr<bool> {
+        if self.use_precomputed {
+            return Ok(IOResult::Done(self.step_precomputed()));
+        }
         let (Some(graph), Some(cursor)) = (self.graph.as_ref(), self.cursor.as_mut()) else {
             return Ok(IOResult::Done(false));
         };
@@ -420,12 +471,16 @@ impl GraphExpandCursor {
             TraversalStep::Pending => Ok(IOResult::IO(IOCompletions(Completion::new_yield()))),
             TraversalStep::Done => {
                 self.current = None;
+                self.cursor = None;
                 Ok(IOResult::Done(false))
             }
         }
     }
 
     fn step_blocking(&mut self) -> Result<bool> {
+        if self.use_precomputed {
+            return Ok(self.step_precomputed());
+        }
         let (Some(graph), Some(cursor)) = (self.graph.as_ref(), self.cursor.as_mut()) else {
             return Ok(false);
         };
@@ -445,21 +500,34 @@ impl GraphExpandCursor {
         }
     }
 
+    fn step_precomputed(&mut self) -> bool {
+        if let Some(path) = self.precomputed.get(self.precomputed_pos).cloned() {
+            self.precomputed_pos += 1;
+            self.rowid += 1;
+            self.current = Some(path);
+            true
+        } else {
+            self.current = None;
+            self.use_precomputed = false;
+            false
+        }
+    }
+
     fn column_value(&self, column: usize) -> Value {
         let Some(path) = &self.current else {
             return Value::Null;
         };
         match column {
-            8 => path
+            10 => path
                 .nodes
                 .last()
                 .map_or(Value::Null, |node| Value::from_i64(node.get() as i64)),
-            9 => Value::from_i64(path.hop_count() as i64),
-            10 => Value::build_text(
+            11 => Value::from_i64(path.hop_count() as i64),
+            12 => Value::build_text(
                 serde_json::to_string(&path.nodes.iter().map(|n| n.get()).collect::<Vec<_>>())
                     .unwrap_or_else(|_| "[]".to_owned()),
             ),
-            11 => Value::build_text(
+            13 => Value::build_text(
                 serde_json::to_string(
                     &path
                         .relationships
@@ -490,7 +558,7 @@ impl VirtualTableCursor for GraphExpandCursor {
         _idx_str: Option<&str>,
         _idx_num: i32,
     ) -> IOResultOr<bool> {
-        if self.cursor.is_none() && !self.init_traversal(args)? {
+        if self.cursor.is_none() && !self.use_precomputed && !self.init_traversal(args)? {
             return Ok(IOResult::Done(false));
         }
         self.step_yielding()
@@ -529,6 +597,8 @@ impl InternalVirtualTable for AttachGraphExpandTable {
             column_definition("symmetric", "INTEGER HIDDEN"),
             column_definition("min_hops", "INTEGER HIDDEN"),
             column_definition("max_hops", "INTEGER HIDDEN"),
+            column_definition("target_node", "INTEGER HIDDEN"),
+            column_definition("mode", "INTEGER HIDDEN"),
             column_definition("end_node", "INTEGER"),
             column_definition("hops", "INTEGER"),
             column_definition("path_nodes", "TEXT"),
@@ -641,7 +711,7 @@ fn expand_best_index(
 ) -> IndexInfo {
     let mut usages = Vec::with_capacity(constraints.len());
     for constraint in constraints {
-        if constraint.usable && constraint.column_index < 8 {
+        if constraint.usable && constraint.column_index < 10 {
             usages.push(ConstraintUsage {
                 argv_index: Some(constraint.column_index + 1),
                 omit: true,
@@ -671,5 +741,51 @@ fn arg_i64(value: Option<&Value>) -> Option<i64> {
     match value {
         Some(Value::Numeric(Numeric::Integer(v))) => Some(*v),
         _ => None,
+    }
+}
+
+/// Resolves the `rel_type` hidden argument of `graph_expand`:
+/// - `NULL` / `0` / empty string -> `Some(Vec::new())` (all types)
+/// - positive integer -> `Some(vec![RelationshipTypeId])`
+/// - single type name `"KNOWS"` or JSON array `["KNOWS","LIKES"]` -> mapped
+///   through `rel_type_ids`; returns `None` when none of the requested types
+///   exist in the snapshot (forcing an empty result set).
+fn resolve_rel_type_arg(
+    value: Option<&Value>,
+    rel_type_ids: &std::collections::HashMap<String, RelationshipTypeId>,
+) -> Option<Vec<RelationshipTypeId>> {
+    match value {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Numeric(Numeric::Integer(v))) if *v <= 0 => Some(Vec::new()),
+        Some(Value::Numeric(Numeric::Integer(v))) => {
+            let rt = u32::try_from(*v)
+                .ok()
+                .and_then(|raw| RelationshipTypeId::new(raw).ok())?;
+            Some(vec![rt])
+        }
+        Some(Value::Text(t)) => {
+            let raw = t.as_str().trim();
+            if raw.is_empty() {
+                return Some(Vec::new());
+            }
+            let names: Vec<String> = if raw.starts_with('[') {
+                serde_json::from_str::<Vec<String>>(raw).ok()?
+            } else {
+                vec![raw.to_owned()]
+            };
+            if names.is_empty() {
+                return Some(Vec::new());
+            }
+            let resolved: Vec<RelationshipTypeId> = names
+                .iter()
+                .filter_map(|name| rel_type_ids.get(name).copied())
+                .collect();
+            if resolved.is_empty() {
+                None
+            } else {
+                Some(resolved)
+            }
+        }
+        _ => Some(Vec::new()),
     }
 }

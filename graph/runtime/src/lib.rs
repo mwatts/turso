@@ -19,7 +19,10 @@ pub use path_policy::{
     resolve_path_algorithm, PathAlgorithm, PathPolicyError, PathSelector, WeightClass,
     PATH_POLICY_VERSION,
 };
-pub use shortest::{shortest_path, weighted_shortest_path, ShortestPathRequest};
+pub use shortest::{
+    all_shortest_paths, shortest_path, shortest_path_min_hops, weighted_shortest_path,
+    ShortestPathRequest,
+};
 pub use traversal::{
     traverse, Path, TraversalCursor, TraversalOrder, TraversalRequest, TraversalStep, Uniqueness,
 };

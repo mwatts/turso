@@ -107,7 +107,9 @@ pattern_element = { role_pattern | path_pattern }
 role_pattern = { relationship_body ~ role_arguments }
 role_arguments = { "(" ~ role_argument ~ ("," ~ role_argument)* ~ ")" }
 role_argument = { identifier ~ ":" ~ expression }
-path_pattern = { (identifier ~ "=")? ~ node_pattern ~ (relationship_pattern ~ node_pattern)* }
+path_pattern = { (identifier ~ "=")? ~ (shortest_path_pattern | node_pattern ~ (relationship_pattern ~ node_pattern)*) }
+shortest_path_pattern = { shortest_path_kw ~ "(" ~ node_pattern ~ relationship_pattern ~ node_pattern ~ ")" }
+shortest_path_kw = @{ (^"allshortestpaths" | ^"shortestpath") ~ !ident_char }
 node_pattern = { "(" ~ identifier? ~ node_labels? ~ map_literal? ~ ")" }
 node_labels = { (":" ~ alias_identifier)+ }
 

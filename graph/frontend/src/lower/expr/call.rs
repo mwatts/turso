@@ -681,9 +681,169 @@ pub(crate) fn lower_function(
                 vec![lit_text("tostring"), val, lit_int(strict)],
             ))
         }
+        "shortestpath" | "allshortestpaths" | "shortest_path" | "all_shortest_paths" => {
+            lower_shortest_path_call(&lc, arguments, scope)
+        }
         _ => {
             let lowered = lower_args(arguments, scope)?;
             Ok(fn_call_with_distinct(fn_name, lowered, distinct))
         }
+    }
+}
+
+fn lower_shortest_path_call(
+    lc: &str,
+    arguments: &[Spanned<Expression>],
+    scope: &mut ExprScope<'_>,
+) -> Result<Box<ast::Expr>> {
+    let graph = scope
+        .graph
+        .ok_or_else(|| Error::not_supported("shortestPath requires an active graph context"))?;
+    let graph_id = graph.id.get() as i64;
+    let is_all = lc == "allshortestpaths" || lc == "all_shortest_paths";
+    let mode = if is_all { 2_i64 } else { 1_i64 };
+
+    let (start_expr, end_expr, rel_type_expr, from_role, to_role, symmetric, min_hops, max_hops) =
+        if let Some(Spanned {
+            value: Expression::PatternPredicate { path },
+            ..
+        }) = arguments.first()
+        {
+            let Some((rel, end_pat)) = path.steps.first() else {
+                return Err(Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    "shortestPath pattern requires a relationship",
+                ));
+            };
+            let start_var = path.start.variable.as_ref().ok_or_else(|| {
+                Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    "shortestPath() start node must reference a bound variable",
+                )
+            })?;
+            let end_var = end_pat.variable.as_ref().ok_or_else(|| {
+                Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    "shortestPath() end node must reference a bound variable",
+                )
+            })?;
+            let start_e = lower_expr(&Expression::Variable(start_var.value.clone()), scope)?;
+            let end_e = lower_expr(&Expression::Variable(end_var.value.clone()), scope)?;
+            let (fr, tr, sym) = match rel.direction {
+                turso_graph_cypher::Direction::Outgoing => (
+                    crate::snapshot::DEFAULT_START_ROLE_ID,
+                    crate::snapshot::DEFAULT_END_ROLE_ID,
+                    0_i64,
+                ),
+                turso_graph_cypher::Direction::Incoming => (
+                    crate::snapshot::DEFAULT_END_ROLE_ID,
+                    crate::snapshot::DEFAULT_START_ROLE_ID,
+                    0_i64,
+                ),
+                turso_graph_cypher::Direction::Both => (
+                    crate::snapshot::DEFAULT_START_ROLE_ID,
+                    crate::snapshot::DEFAULT_END_ROLE_ID,
+                    1_i64,
+                ),
+            };
+            let (min_h, max_h) = match &rel.range {
+                Some(r) => (
+                    i64::from(r.value.min.unwrap_or(1)),
+                    i64::from(r.value.max.unwrap_or(64)),
+                ),
+                None => (1_i64, 1_i64),
+            };
+            let rt_e = if rel.types.is_empty() {
+                lit_null()
+            } else if rel.types.len() == 1 {
+                lit_text(&rel.types[0].value)
+            } else {
+                let names: Vec<&str> = rel.types.iter().map(|t| t.value.as_str()).collect();
+                lit_text(&serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_owned()))
+            };
+            (start_e, end_e, rt_e, fr, tr, sym, min_h, max_h)
+        } else if arguments.len() >= 2 {
+            let start_e = lower_expr(&arguments[0].value, scope)?;
+            let end_e = lower_expr(&arguments[1].value, scope)?;
+            let rt_e = if let Some(arg2) = arguments.get(2) {
+                lower_expr(&arg2.value, scope)?
+            } else {
+                lit_null()
+            };
+            (
+                start_e,
+                end_e,
+                rt_e,
+                crate::snapshot::DEFAULT_START_ROLE_ID,
+                crate::snapshot::DEFAULT_END_ROLE_ID,
+                0_i64,
+                0_i64,
+                64_i64,
+            )
+        } else {
+            return Err(Error::cypher(
+                crate::error::STATUS_SYNTAX_ERROR,
+                format!("{lc}() expects a path pattern or (startNode, endNode[, relTypes])"),
+            ));
+        };
+
+    let ge_alias = scope.fresh_alias("sp");
+    let ge_tbl = table_call(
+        crate::vtab::GRAPH_EXPAND_VTAB_NAME,
+        vec![
+            lit_int(graph_id),
+            start_expr,
+            rel_type_expr,
+            lit_int(i64::from(from_role)),
+            lit_int(i64::from(to_role)),
+            lit_int(symmetric),
+            lit_int(min_hops),
+            lit_int(max_hops),
+            end_expr,
+            lit_int(mode),
+        ],
+        Some(&ge_alias),
+    );
+    let path_obj = fn_call(
+        "json_object",
+        vec![
+            lit_text("nodes"),
+            fn_call("json", vec![qual(&ge_alias, "path_nodes")]),
+            lit_text("relationships"),
+            fn_call("json", vec![qual(&ge_alias, "path_rels")]),
+        ],
+    );
+    let from = Some(ast::FromClause {
+        select: ge_tbl,
+        joins: Vec::new(),
+    });
+    if is_all {
+        let sel = select_from_one(
+            None,
+            one_select(
+                false,
+                vec![result_col(
+                    fn_call("json_group_array", vec![path_obj]),
+                    None,
+                )],
+                from,
+                None,
+                None,
+            ),
+            Vec::new(),
+            None,
+        );
+        Ok(fn_call("coalesce", vec![subquery(sel), lit_text("[]")]))
+    } else {
+        let sel = select_from_one(
+            None,
+            one_select(false, vec![result_col(path_obj, None)], from, None, None),
+            Vec::new(),
+            Some(ast::Limit {
+                expr: lit_int(1),
+                offset: None,
+            }),
+        );
+        Ok(subquery(sel))
     }
 }

@@ -13,7 +13,7 @@ pub use ast::{
     Expression, ForeachClause, GraphDdl, Literal, MapProjectionItem, MatchClause, MergeClause,
     NodeDecl, NodePattern, PathPattern, Pattern, PatternElement, ProjectionClause, ProjectionItem,
     PropertyTarget, QuantifierKind, Query, RelationDecl, RelationshipPattern, RelationshipRange,
-    RemoveClause, RemoveItem, RoleArgument, RoleDecl, RolePattern, SetClause, SetItem, SortItem,
-    Span, Spanned, UnaryOperator, UnionBranch, UnwindClause, YieldItem,
+    RemoveClause, RemoveItem, RoleArgument, RoleDecl, RolePattern, SetClause, SetItem,
+    ShortestPathKind, SortItem, Span, Spanned, UnaryOperator, UnionBranch, UnwindClause, YieldItem,
 };
 pub use parser::{parse, parse_ddl, ParseError};

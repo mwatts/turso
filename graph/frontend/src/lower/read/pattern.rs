@@ -84,6 +84,9 @@ impl<'a> StageBuilder<'a> {
                 ));
             }
         }
+        if let Some(sp_kind) = path.shortest_path {
+            return self.lower_shortest_path_pattern(path, sp_kind, optional);
+        }
         let mut prev_node = self.bind_node(&path.start, optional)?;
         let mut path_nodes: Vec<Box<ast::Expr>> = vec![qual(&prev_node.alias, &prev_node.id_col)];
         let mut path_rels: Vec<Box<ast::Expr>> = Vec::new();
@@ -350,7 +353,7 @@ impl<'a> StageBuilder<'a> {
         Ok(())
     }
 
-    fn bind_node(&mut self, pat: &NodePattern, optional: bool) -> Result<BoundNode> {
+    pub(super) fn bind_node(&mut self, pat: &NodePattern, optional: bool) -> Result<BoundNode> {
         self.bind_node_with_target(pat, optional, None)
     }
 

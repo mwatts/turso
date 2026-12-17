@@ -172,9 +172,16 @@ pub struct MatchClause {
     pub predicate: Option<Spanned<Expression>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShortestPathKind {
+    Single,
+    All,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathPattern {
     pub variable: Option<Spanned<String>>,
+    pub shortest_path: Option<ShortestPathKind>,
     pub start: NodePattern,
     pub steps: Vec<(RelationshipPattern, NodePattern)>,
     pub span: Span,

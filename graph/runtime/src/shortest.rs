@@ -120,6 +120,131 @@ pub fn shortest_path(
     Ok(None)
 }
 
+/// Finds a single unweighted shortest path of length `>= min_hops` and
+/// `<= request.max_hops` from `request.source` to `request.target`.
+pub fn shortest_path_min_hops(
+    graph: &Graph,
+    request: &ShortestPathRequest,
+    min_hops: u32,
+    limits: TraversalLimits,
+    cancellation: &dyn Cancellation,
+) -> RuntimeResult<Option<Path>> {
+    if min_hops == 0 {
+        return shortest_path(graph, request, limits, cancellation);
+    }
+    let mut paths = all_shortest_paths_inner(graph, request, min_hops, true, limits, cancellation)?;
+    Ok(paths.pop())
+}
+
+/// Finds all unweighted shortest paths of length `>= min_hops` and
+/// `<= request.max_hops` from `request.source` to `request.target`.
+pub fn all_shortest_paths(
+    graph: &Graph,
+    request: &ShortestPathRequest,
+    min_hops: u32,
+    limits: TraversalLimits,
+    cancellation: &dyn Cancellation,
+) -> RuntimeResult<Vec<Path>> {
+    all_shortest_paths_inner(graph, request, min_hops, false, limits, cancellation)
+}
+
+fn all_shortest_paths_inner(
+    graph: &Graph,
+    request: &ShortestPathRequest,
+    min_hops: u32,
+    first_only: bool,
+    limits: TraversalLimits,
+    cancellation: &dyn Cancellation,
+) -> RuntimeResult<Vec<Path>> {
+    validate_request(graph, request)?;
+    let mut budget = Budget::new(limits)?;
+    budget.require_hops(request.max_hops)?;
+    let initial = Path {
+        nodes: vec![request.source],
+        relationships: Vec::new(),
+        relationship_types: Vec::new(),
+        from_roles: Vec::new(),
+        to_roles: Vec::new(),
+        total_weight: 0,
+    };
+    if min_hops == 0 && request.source == request.target {
+        budget.path()?;
+        return Ok(vec![initial]);
+    }
+    let pairs = graph.resolve_pairs(
+        &request.relationship_types,
+        request.from_role,
+        request.to_role,
+        request.symmetric,
+    );
+    let mut frontier = VecDeque::from([initial]);
+    let mut best_depth: HashMap<NodeId, u32> = HashMap::new();
+    if min_hops == 0 {
+        best_depth.insert(request.source, 0);
+    }
+    let mut found_depth: Option<u32> = None;
+    let mut results: Vec<Path> = Vec::new();
+
+    while let Some(path) = frontier.pop_front() {
+        if cancellation.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+        budget.work()?;
+        let depth = path.relationships.len() as u32;
+        if let Some(best) = found_depth {
+            if depth > best {
+                break;
+            }
+        }
+        let current = *path.nodes.last().expect("path always has a node");
+        if depth >= min_hops && current == request.target {
+            budget.path()?;
+            found_depth = Some(depth);
+            results.push(path);
+            if first_only {
+                break;
+            }
+            continue;
+        }
+        if depth == request.max_hops || found_depth.is_some_and(|best| depth >= best) {
+            continue;
+        }
+        let next_depth = depth + 1;
+        for neighbor in graph.neighbors(current, &pairs) {
+            if cancellation.is_cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
+            budget.work()?;
+            budget.edge()?;
+            // Avoid reusing an edge in the same path (trail uniqueness).
+            if path.relationships.contains(&neighbor.relationship) {
+                continue;
+            }
+            // Prune non-target nodes already reached at a strictly shallower depth.
+            if neighbor.node != request.target {
+                if let Some(&seen) = best_depth.get(&neighbor.node) {
+                    if next_depth > seen || (first_only && next_depth >= seen) {
+                        continue;
+                    }
+                }
+                best_depth.insert(neighbor.node, next_depth);
+            }
+            let mut child = path.clone();
+            child.nodes.push(neighbor.node);
+            child.relationships.push(neighbor.relationship);
+            child.relationship_types.push(neighbor.relationship_type);
+            child.from_roles.push(neighbor.from_role);
+            child.to_roles.push(neighbor.to_role);
+            child.total_weight = child
+                .total_weight
+                .checked_add(neighbor.weight)
+                .ok_or(RuntimeError::CostOverflow)?;
+            frontier.push_back(child);
+        }
+    }
+    Ok(results)
+}
+
 struct WeightedState {
     cost: u64,
     serial: u64,

@@ -1,15 +1,19 @@
 //! Variable-length path (`[*min..max]`) recursive CTE and CSR `graph_expand` lowering.
 
 use turso_ast as ast;
-use turso_graph_cypher::{Direction, NodePattern, RelationshipPattern};
+use turso_graph_cypher::{
+    Direction, NodePattern, PathPattern, RelationshipPattern, ShortestPathKind,
+};
 
 use crate::error::{Error, Result};
 use crate::lower::ast_builder::{
-    and_all, bin, cte, fn_call, join_inner, lit_int, lit_text, one_select, or_all, qual,
-    result_col, table_ref,
+    and_all, bin, cte, fn_call, is_null, join_inner, lit_int, lit_null, lit_text, one_select,
+    or_all, qual, result_col, table_call, table_ref,
 };
 use crate::lower::expr::VarBinding;
 use crate::schema_init::{owned_edges_table, owned_nodes_table};
+use crate::snapshot::{DEFAULT_END_ROLE_ID, DEFAULT_START_ROLE_ID};
+use crate::vtab::GRAPH_EXPAND_VTAB_NAME;
 
 use super::{extract_binary_role_cols, resolve_adopted_rel_source, BoundNode, StageBuilder};
 
@@ -285,5 +289,88 @@ impl<'a> StageBuilder<'a> {
         let next_node =
             self.bind_node_with_target(next_pat, optional, Some(qual(&vlp_alias, "end_id")))?;
         Ok((next_node, qual(&vlp_alias, "hops"), rels_json_expr))
+    }
+
+    /// Lowers `MATCH [p =] shortestPath((a)-[r:T*min..max]->(b))` and
+    /// `allShortestPaths(...)` directly onto the CSR-backed `graph_expand` TVF.
+    pub(super) fn lower_shortest_path_pattern(
+        &mut self,
+        path: &PathPattern,
+        kind: ShortestPathKind,
+        optional: bool,
+    ) -> Result<()> {
+        let Some((rel, end_pat)) = path.steps.first() else {
+            return Err(Error::cypher(
+                crate::error::STATUS_SYNTAX_ERROR,
+                "shortestPath pattern requires a relationship",
+            ));
+        };
+        let start_node = self.bind_node(&path.start, optional)?;
+        let end_node = self.bind_node(end_pat, optional)?;
+
+        let (from_role, to_role, symmetric) = match rel.direction {
+            Direction::Outgoing => (DEFAULT_START_ROLE_ID, DEFAULT_END_ROLE_ID, 0_i64),
+            Direction::Incoming => (DEFAULT_END_ROLE_ID, DEFAULT_START_ROLE_ID, 0_i64),
+            Direction::Both => (DEFAULT_START_ROLE_ID, DEFAULT_END_ROLE_ID, 1_i64),
+        };
+        let (min_hops, max_hops) = match &rel.range {
+            Some(r) => (
+                i64::from(r.value.min.unwrap_or(1)),
+                i64::from(r.value.max.unwrap_or(64)),
+            ),
+            None => (1_i64, 1_i64),
+        };
+        let rel_type_expr = if rel.types.is_empty() {
+            lit_null()
+        } else if rel.types.len() == 1 {
+            lit_text(&rel.types[0].value)
+        } else {
+            let names: Vec<&str> = rel.types.iter().map(|t| t.value.as_str()).collect();
+            lit_text(&serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_owned()))
+        };
+        let mode = match kind {
+            ShortestPathKind::Single => 1_i64,
+            ShortestPathKind::All => 2_i64,
+        };
+        let graph_id = self.graph.id.get() as i64;
+        let ge_alias = self.fresh_alias("sp");
+        let ge_tbl = table_call(
+            GRAPH_EXPAND_VTAB_NAME,
+            vec![
+                lit_int(graph_id),
+                qual(&start_node.alias, &start_node.id_col),
+                rel_type_expr,
+                lit_int(i64::from(from_role)),
+                lit_int(i64::from(to_role)),
+                lit_int(symmetric),
+                lit_int(min_hops),
+                lit_int(max_hops),
+                qual(&end_node.alias, &end_node.id_col),
+                lit_int(mode),
+            ],
+            Some(&ge_alias),
+        );
+        self.push_table(ge_tbl, optional, None);
+
+        if let Some(rel_var) = &rel.variable {
+            self.scope.vars.insert(
+                rel_var.value.clone(),
+                VarBinding::Scalar {
+                    expr: qual(&ge_alias, "path_rels"),
+                },
+            );
+        }
+        if let Some(pvar) = &path.variable {
+            self.scope.vars.insert(
+                pvar.value.clone(),
+                VarBinding::Path {
+                    nodes_expr: qual(&ge_alias, "path_nodes"),
+                    rels_expr: qual(&ge_alias, "path_rels"),
+                    hops_expr: qual(&ge_alias, "hops"),
+                    null_guard: Some(is_null(qual(&ge_alias, "end_node"))),
+                },
+            );
+        }
+        Ok(())
     }
 }

@@ -298,4 +298,35 @@ fn csr_snapshot_builder_powers_graph_expand_and_shortest_path() {
     assert_eq!(rows[0][1], Value::from_i64(1));
     assert_eq!(rows[1][0], Value::from_i64(id_c));
     assert_eq!(rows[1][1], Value::from_i64(2));
+
+    // Also add a parallel 2-hop route A -> D -> C and verify Cypher
+    // `MATCH p = shortestPath(...)` and `allShortestPaths(...)` auto-refresh
+    // the CSR snapshot and return the shortest hop count and both shortest routes.
+    conn.execute_cypher(
+        "net",
+        "MATCH (a:Node {name: 'A'}), (c:Node {name: 'C'}) \
+         CREATE (a)-[:LINK]->(:Node {name: 'D'})-[:LINK]->(c)",
+    )
+    .expect("create parallel route");
+
+    let sp_rows = conn
+        .execute_cypher(
+            "net",
+            "MATCH p = shortestPath((a:Node {name: 'A'})-[:LINK*]->(c:Node {name: 'C'})) \
+             RETURN length(p)",
+        )
+        .expect("cypher shortestPath");
+    assert_eq!(sp_rows, vec![vec![Value::from_i64(2)]]);
+
+    let all_rows = conn
+        .execute_cypher(
+            "net",
+            "MATCH p = allShortestPaths((a:Node {name: 'A'})-[:LINK*]->(c:Node {name: 'C'})) \
+             RETURN length(p)",
+        )
+        .expect("cypher allShortestPaths");
+    assert_eq!(
+        all_rows,
+        vec![vec![Value::from_i64(2)], vec![Value::from_i64(2)]]
+    );
 }

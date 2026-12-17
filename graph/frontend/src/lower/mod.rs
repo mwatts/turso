@@ -57,6 +57,116 @@ pub(crate) struct CompiledQuery {
     pub(crate) result_types: Vec<turso_graph_ir::ValueType>,
 }
 
+/// Returns true when `query` uses `shortestPath`, `allShortestPaths`,
+/// `shortest_path`, or `all_shortest_paths` and therefore needs a fresh CSR
+/// snapshot for `graph_expand`.
+pub(crate) fn uses_shortest_path(query: &Query) -> bool {
+    fn expr_uses(expr: &turso_graph_cypher::Expression) -> bool {
+        use turso_graph_cypher::Expression as E;
+        match expr {
+            E::Function {
+                name, arguments, ..
+            } => {
+                let lc = name.value.to_ascii_lowercase();
+                matches!(
+                    lc.as_str(),
+                    "shortestpath" | "allshortestpaths" | "shortest_path" | "all_shortest_paths"
+                ) || arguments.iter().any(|a| expr_uses(&a.value))
+            }
+            E::Binary { left, right, .. } => expr_uses(&left.value) || expr_uses(&right.value),
+            E::Unary { operand, .. } | E::HasLabels { operand, .. } | E::Cast { operand, .. } => {
+                expr_uses(&operand.value)
+            }
+            E::Property { entity, .. } => expr_uses(&entity.value),
+            E::Index { base, index } => expr_uses(&base.value) || expr_uses(&index.value),
+            E::Slice { base, from, to } => {
+                expr_uses(&base.value)
+                    || from.as_deref().is_some_and(|e| expr_uses(&e.value))
+                    || to.as_deref().is_some_and(|e| expr_uses(&e.value))
+            }
+            E::List(items) => items.iter().any(|e| expr_uses(&e.value)),
+            E::Map(entries) => entries.iter().any(|(_, v)| expr_uses(&v.value)),
+            E::MapProjection { items, .. } => items.iter().any(|i| match i {
+                turso_graph_cypher::MapProjectionItem::Literal { value, .. } => {
+                    expr_uses(&value.value)
+                }
+                _ => false,
+            }),
+            E::ListComprehension {
+                list,
+                predicate,
+                map,
+                ..
+            } => {
+                expr_uses(&list.value)
+                    || predicate.as_deref().is_some_and(|e| expr_uses(&e.value))
+                    || map.as_deref().is_some_and(|e| expr_uses(&e.value))
+            }
+            E::PatternComprehension {
+                path,
+                predicate,
+                projection,
+            } => {
+                path.shortest_path.is_some()
+                    || predicate.as_deref().is_some_and(|e| expr_uses(&e.value))
+                    || expr_uses(&projection.value)
+            }
+            E::Case {
+                subject,
+                branches,
+                default,
+            } => {
+                subject.as_deref().is_some_and(|e| expr_uses(&e.value))
+                    || branches
+                        .iter()
+                        .any(|(c, t)| expr_uses(&c.value) || expr_uses(&t.value))
+                    || default.as_deref().is_some_and(|e| expr_uses(&e.value))
+            }
+            E::Quantifier {
+                list, predicate, ..
+            } => expr_uses(&list.value) || expr_uses(&predicate.value),
+            E::Reduce {
+                initial,
+                list,
+                expression,
+                ..
+            } => expr_uses(&initial.value) || expr_uses(&list.value) || expr_uses(&expression.value),
+            E::PatternSubquery {
+                paths, predicate, ..
+            } => {
+                paths.elements.iter().any(|el| {
+                    matches!(el, turso_graph_cypher::PatternElement::Path(p) if p.shortest_path.is_some())
+                }) || predicate.as_deref().is_some_and(|e| expr_uses(&e.value))
+            }
+            _ => false,
+        }
+    }
+
+    fn branch_uses(clauses: &[turso_graph_cypher::Spanned<Clause>]) -> bool {
+        clauses.iter().any(|c| match &c.value {
+            Clause::Match(m) => {
+                m.paths.elements.iter().any(|el| {
+                    matches!(el, turso_graph_cypher::PatternElement::Path(p) if p.shortest_path.is_some())
+                }) || m.predicate.as_ref().is_some_and(|p| expr_uses(&p.value))
+            }
+            Clause::Return(proj) | Clause::With(proj) => {
+                proj.items.iter().any(|i| {
+                    matches!(
+                        i,
+                        turso_graph_cypher::ProjectionItem::Expression { expression, .. }
+                            if expr_uses(&expression.value)
+                    )
+                }) || proj.predicate.as_ref().is_some_and(|p| expr_uses(&p.value))
+            }
+            Clause::Unwind(u) => expr_uses(&u.expression.value),
+            Clause::CallSubquery(sub) => uses_shortest_path(sub),
+            _ => false,
+        })
+    }
+
+    branch_uses(&query.clauses) || query.unions.iter().any(|u| branch_uses(&u.clauses))
+}
+
 /// Returns true when any clause in `query` mutates graph state.
 pub(crate) fn is_mutation_query(query: &Query) -> bool {
     let branch_mutates = |clauses: &[turso_graph_cypher::Spanned<Clause>]| {

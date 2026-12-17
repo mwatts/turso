@@ -28,7 +28,8 @@ use crate::functions::register_attach_functions;
 use crate::hooks::{CachedSnapshot, ExpandEstimate, FreshnessStamp, GraphSessionState};
 use crate::lower::mutation::bind_query_params;
 use crate::lower::{
-    compile_explain_query, compile_read_query, is_mutation_query, LowerOptions, ProcedureSpec,
+    compile_explain_query, compile_read_query, is_mutation_query, uses_shortest_path, LowerOptions,
+    ProcedureSpec,
 };
 use crate::params::Parameters;
 use crate::port::{
@@ -424,6 +425,9 @@ impl GraphConnection {
             self.session.invalidate_snapshots();
             Ok(QueryResult { rows, result_types })
         } else {
+            if uses_shortest_path(&query) {
+                self.ensure_snapshot(graph_name, BuildLimits::default())?;
+            }
             let compiled = compile_read_query(&graph, &query, self.lower_options())?;
             let mut core_stmt = self
                 .conn
@@ -475,8 +479,22 @@ impl GraphConnection {
             .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?
             .clone();
         let (csr, rel_types) = build_csr_snapshot(&self.conn, &graph, limits)?;
-        self.install_snapshot(graph.id, csr.clone())?;
+        self.install_snapshot_with_types(graph.id, csr.clone(), rel_types.clone())?;
         Ok((csr, rel_types))
+    }
+
+    /// Ensures a fresh CSR snapshot for `graph_name` is cached in the session,
+    /// rebuilding only when the freshness stamp has changed.
+    pub fn ensure_snapshot(&self, graph_name: &str, limits: BuildLimits) -> Result<()> {
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?;
+        if self.snapshot_is_fresh(graph.id)? {
+            return Ok(());
+        }
+        let _ = self.build_snapshot(graph_name, limits)?;
+        Ok(())
     }
 
     /// Prepares raw SQLite SQL directly against the underlying connection.
@@ -502,9 +520,24 @@ impl GraphConnection {
     /// Installs an in-memory CSR snapshot for `graph_id` stamped with the
     /// current `(total_changes, data_version, tx_state, rollback_epoch)`.
     pub fn install_snapshot(&self, graph_id: GraphId, graph: Arc<Graph>) -> Result<()> {
+        self.install_snapshot_with_types(graph_id, graph, HashMap::new())
+    }
+
+    fn install_snapshot_with_types(
+        &self,
+        graph_id: GraphId,
+        graph: Arc<Graph>,
+        rel_type_ids: HashMap<String, RelationshipTypeId>,
+    ) -> Result<()> {
         let stamp = self.current_freshness_stamp()?;
-        self.session
-            .put_snapshot(graph_id, CachedSnapshot { graph, stamp });
+        self.session.put_snapshot(
+            graph_id,
+            CachedSnapshot {
+                graph,
+                rel_type_ids,
+                stamp,
+            },
+        );
         Ok(())
     }
 

@@ -4,7 +4,7 @@ use pest::iterators::Pair;
 
 use crate::{
     Direction, NodePattern, PathPattern, Pattern, PatternElement, RelationshipPattern,
-    RelationshipRange, RoleArgument, RolePattern, Span, Spanned,
+    RelationshipRange, RoleArgument, RolePattern, ShortestPathKind, Span, Spanned,
 };
 
 use super::expr::{walk_expression, walk_map};
@@ -23,10 +23,40 @@ pub(super) fn walk_path(pair: Pair<'_, Rule>) -> Result<PathPattern, ParseError>
     } else {
         None
     };
-    let start_pair = inner
+    let first_pair = inner
         .next()
         .ok_or_else(|| ParseError::at(span, "path has no start node"))?;
-    let start = walk_node(start_pair)?;
+    if first_pair.as_rule() == Rule::shortest_path_pattern {
+        let mut sp = first_pair.into_inner();
+        let kw = sp
+            .next()
+            .ok_or_else(|| ParseError::at(span, "shortest path missing keyword"))?;
+        let kind = if kw.as_str().eq_ignore_ascii_case("allshortestpaths") {
+            ShortestPathKind::All
+        } else {
+            ShortestPathKind::Single
+        };
+        let start_node = walk_node(
+            sp.next()
+                .ok_or_else(|| ParseError::at(span, "shortest path missing start node"))?,
+        )?;
+        let rel = walk_relationship(
+            sp.next()
+                .ok_or_else(|| ParseError::at(span, "shortest path missing relationship"))?,
+        )?;
+        let end_node = walk_node(
+            sp.next()
+                .ok_or_else(|| ParseError::at(span, "shortest path missing end node"))?,
+        )?;
+        return Ok(PathPattern {
+            variable,
+            shortest_path: Some(kind),
+            start: start_node,
+            steps: vec![(rel, end_node)],
+            span,
+        });
+    }
+    let start = walk_node(first_pair)?;
     let mut steps = Vec::new();
     while let Some(relationship) = inner.next() {
         let relationship = walk_relationship(relationship)?;
@@ -37,6 +67,7 @@ pub(super) fn walk_path(pair: Pair<'_, Rule>) -> Result<PathPattern, ParseError>
     }
     Ok(PathPattern {
         variable,
+        shortest_path: None,
         start,
         steps,
         span,

@@ -502,6 +502,7 @@ fn resolve_pattern_elem_props(
             }
             Ok(PatternElement::Path(PathPattern {
                 variable: path.variable.clone(),
+                shortest_path: path.shortest_path,
                 start,
                 steps,
                 span: path.span,

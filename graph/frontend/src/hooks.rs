@@ -12,7 +12,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use turso_core::connection::TransactionState;
 use turso_core::{Connection, ConnectionHooks, SavepointMemo};
-use turso_graph_ir::GraphId;
+use turso_graph_ir::{GraphId, RelationshipTypeId};
 use turso_graph_runtime::Graph;
 
 use crate::lower::ProcedureSpec;
@@ -31,6 +31,7 @@ pub(crate) struct FreshnessStamp {
 #[derive(Clone)]
 pub(crate) struct CachedSnapshot {
     pub(crate) graph: Arc<Graph>,
+    pub(crate) rel_type_ids: HashMap<String, RelationshipTypeId>,
     pub(crate) stamp: FreshnessStamp,
 }
 
