@@ -22,6 +22,7 @@ use crate::{
 
 pub mod backing_btree;
 pub mod backing_store;
+pub mod diskann;
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 pub mod fts;
 pub mod toy_vector_sparse_ivf;
@@ -31,6 +32,7 @@ pub use backing_store::{
 };
 
 pub const BACKING_BTREE_INDEX_METHOD_NAME: &str = "backing_btree";
+pub const DISKANN_INDEX_METHOD_NAME: &str = diskann::DISKANN_INDEX_METHOD_NAME;
 pub const TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME: &str = "toy_vector_sparse_ivf";
 
 /// Default for `PRAGMA fts_merge_threshold`: the number of visible FTS
