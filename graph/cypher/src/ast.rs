@@ -88,6 +88,7 @@ pub struct MergeClause {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PropertyTarget {
     pub variable: Spanned<String>,
+    pub entity: Option<Box<Spanned<Expression>>>,
     pub property: Spanned<String>,
 }
 
@@ -130,14 +131,23 @@ pub struct SetClause {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum RemoveItem {
+    Property(PropertyTarget),
+    Labels {
+        variable: Spanned<String>,
+        labels: Vec<Spanned<String>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct RemoveClause {
-    pub items: Vec<PropertyTarget>,
+    pub items: Vec<RemoveItem>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeleteClause {
     pub detach: bool,
-    pub variables: Vec<Spanned<String>>,
+    pub expressions: Vec<Spanned<Expression>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -292,6 +302,7 @@ pub enum BinaryOperator {
     StartsWith,
     EndsWith,
     Contains,
+    RegexMatch,
     /// Apache AGE agtype concatenation (`||`).
     Concat,
     Add,
@@ -329,6 +340,8 @@ pub enum BinaryOperator {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnaryOperator {
     Not,
+    Negate,
+    Plus,
     IsNull,
     IsNotNull,
 }

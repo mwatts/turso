@@ -8,7 +8,7 @@
 //! `$param` parameters, and evaluates any trailing `RETURN` clause via compiled
 //! `turso_ast` `SELECT` in VDBE.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -18,8 +18,8 @@ use turso_core::namespace::NamespaceId;
 use turso_core::{Connection, Numeric, Value};
 use turso_graph_cypher::{
     Clause, CreateClause, DeleteClause, Direction, Expression, ForeachClause, Literal, MatchClause,
-    MergeClause, NodePattern, PathPattern, PatternElement, ProjectionClause, Query,
-    RelationshipPattern, RemoveClause, RolePattern, SetClause, SetItem, Spanned,
+    MergeClause, NodePattern, PathPattern, PatternElement, ProjectionClause, PropertyTarget, Query,
+    RelationshipPattern, RemoveClause, RemoveItem, RolePattern, SetClause, SetItem, Spanned,
 };
 
 use crate::catalog::{next_id, with_write_tx};
@@ -60,6 +60,7 @@ pub(crate) fn execute_mutation(
     let graph_id = graph.id.get() as i64;
     with_write_tx(conn, || {
         let mut rows: Vec<HashMap<String, BoundValue>> = vec![HashMap::new()];
+        let mut known_vars: HashSet<String> = HashSet::new();
         let mut return_clause: Option<&ProjectionClause> = None;
 
         for spanned in &query.clauses {
@@ -74,6 +75,7 @@ pub(crate) fn execute_mutation(
                         graph_id,
                         &spanned.value,
                         &mut rows,
+                        &mut known_vars,
                         params,
                         options,
                     )?;
@@ -91,20 +93,27 @@ pub(crate) fn execute_mutation(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal mutation pipeline clause dispatcher"
+)]
 fn exec_clause(
     conn: &Arc<Connection>,
     graph: &RegisteredGraph,
     graph_id: i64,
     clause: &Clause,
     rows: &mut Vec<HashMap<String, BoundValue>>,
+    known_vars: &mut HashSet<String>,
     params: &Parameters,
     options: LowerOptions,
 ) -> Result<()> {
     match clause {
         Clause::Match(m) => {
+            collect_pattern_var_names(&m.paths.elements, known_vars);
             *rows = match_binding_rows(conn, graph, m, rows, params, options)?;
         }
         Clause::Unwind(u) => {
+            known_vars.insert(u.alias.value.clone());
             let mut next_rows = Vec::new();
             for binding in rows.iter() {
                 let items =
@@ -119,13 +128,33 @@ fn exec_clause(
         }
         Clause::With(with_proj) => {
             *rows = eval_mutation_with(conn, graph, graph_id, with_proj, rows, params, options)?;
+            let mut next_known = HashSet::new();
+            for (idx, item) in with_proj.items.iter().enumerate() {
+                match item {
+                    turso_graph_cypher::ProjectionItem::All(_) => {
+                        next_known.extend(known_vars.iter().cloned());
+                    }
+                    turso_graph_cypher::ProjectionItem::Expression { expression, alias } => {
+                        let key = alias.as_ref().map(|a| a.value.clone()).unwrap_or_else(|| {
+                            match &expression.value {
+                                Expression::Variable(v) => v.clone(),
+                                _ => format!("c{idx}"),
+                            }
+                        });
+                        next_known.insert(key);
+                    }
+                }
+            }
+            *known_vars = next_known;
         }
         Clause::Create(c) => {
+            collect_pattern_var_names(&c.paths.elements, known_vars);
             for binding in rows.iter_mut() {
                 exec_create(conn, graph, graph_id, c, binding, params)?;
             }
         }
         Clause::Merge(m) => {
+            collect_pattern_var_names(std::slice::from_ref(&m.path), known_vars);
             for binding in rows.iter_mut() {
                 exec_merge(conn, graph, graph_id, m, binding, params, options)?;
             }
@@ -137,17 +166,22 @@ fn exec_clause(
         }
         Clause::Remove(r) => {
             for binding in rows.iter() {
-                exec_remove(conn, graph_id, r, binding)?;
+                exec_remove(conn, graph, graph_id, r, binding, params)?;
             }
         }
         Clause::Delete(d) => {
+            for expr in &d.expressions {
+                validate_delete_expr(&expr.value, known_vars)?;
+            }
             for binding in rows.iter() {
-                exec_delete(conn, graph_id, d, binding)?;
+                exec_delete(conn, graph, graph_id, d, binding, params)?;
             }
         }
         Clause::Foreach(fe) => {
             for binding in rows.iter() {
-                exec_foreach(conn, graph, graph_id, fe, binding, params, options)?;
+                exec_foreach(
+                    conn, graph, graph_id, fe, binding, known_vars, params, options,
+                )?;
             }
         }
         other => {
@@ -159,12 +193,17 @@ fn exec_clause(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal FOREACH mutation clause executor"
+)]
 fn exec_foreach(
     conn: &Arc<Connection>,
     graph: &RegisteredGraph,
     graph_id: i64,
     clause: &ForeachClause,
     outer_binding: &HashMap<String, BoundValue>,
+    outer_known: &HashSet<String>,
     params: &Parameters,
     options: LowerOptions,
 ) -> Result<()> {
@@ -179,6 +218,8 @@ fn exec_foreach(
     for item in items {
         let mut inner_rows = vec![outer_binding.clone()];
         inner_rows[0].insert(clause.variable.value.clone(), BoundValue::Scalar(item));
+        let mut inner_known = outer_known.clone();
+        inner_known.insert(clause.variable.value.clone());
         for body_clause in &clause.body {
             exec_clause(
                 conn,
@@ -186,12 +227,126 @@ fn exec_foreach(
                 graph_id,
                 &body_clause.value,
                 &mut inner_rows,
+                &mut inner_known,
                 params,
                 options,
             )?;
         }
     }
     Ok(())
+}
+
+fn collect_pattern_var_names(elements: &[PatternElement], out: &mut HashSet<String>) {
+    for elem in elements {
+        match elem {
+            PatternElement::Path(path) => collect_path_var_names(path, out),
+            PatternElement::Roles(roles) => {
+                if let Some(var) = &roles.variable {
+                    out.insert(var.value.clone());
+                }
+            }
+        }
+    }
+}
+
+fn collect_path_var_names(path: &PathPattern, out: &mut HashSet<String>) {
+    if let Some(var) = &path.variable {
+        out.insert(var.value.clone());
+    }
+    if let Some(var) = &path.start.variable {
+        out.insert(var.value.clone());
+    }
+    for (rel, node) in &path.steps {
+        if let Some(var) = &rel.variable {
+            out.insert(var.value.clone());
+        }
+        if let Some(var) = &node.variable {
+            out.insert(var.value.clone());
+        }
+    }
+}
+
+fn validate_delete_expr(expr: &Expression, known_vars: &HashSet<String>) -> Result<()> {
+    match expr {
+        Expression::HasLabels { .. } => Err(Error::cypher(
+            "42001",
+            "InvalidDelete: cannot DELETE a label expression; use REMOVE",
+        )),
+        Expression::Literal(Literal::Null) => Ok(()),
+        Expression::Literal(_)
+        | Expression::Binary { .. }
+        | Expression::Unary { .. }
+        | Expression::Map(_)
+        | Expression::PatternSubquery { .. }
+        | Expression::PatternPredicate { .. } => Err(Error::cypher(
+            "42001",
+            "InvalidArgumentType: DELETE expects a node, relationship, or path",
+        )),
+        Expression::Variable(var) => {
+            if !known_vars.contains(var) {
+                return Err(Error::cypher(
+                    "42001",
+                    format!("UndefinedVariable: `{var}` is not defined"),
+                ));
+            }
+            Ok(())
+        }
+        Expression::Property { entity, .. } => check_expr_vars_defined(&entity.value, known_vars),
+        Expression::Index { base, index } => {
+            check_expr_vars_defined(&base.value, known_vars)?;
+            check_expr_vars_defined(&index.value, known_vars)
+        }
+        Expression::Slice { base, from, to } => {
+            check_expr_vars_defined(&base.value, known_vars)?;
+            if let Some(f) = from {
+                check_expr_vars_defined(&f.value, known_vars)?;
+            }
+            if let Some(t) = to {
+                check_expr_vars_defined(&t.value, known_vars)?;
+            }
+            Ok(())
+        }
+        _ => check_expr_vars_defined(expr, known_vars),
+    }
+}
+
+fn check_expr_vars_defined(expr: &Expression, known_vars: &HashSet<String>) -> Result<()> {
+    match expr {
+        Expression::Variable(var) => {
+            if !known_vars.contains(var) {
+                return Err(Error::cypher(
+                    "42001",
+                    format!("UndefinedVariable: `{var}` is not defined"),
+                ));
+            }
+            Ok(())
+        }
+        Expression::Property { entity, .. } => check_expr_vars_defined(&entity.value, known_vars),
+        Expression::Unary { operand, .. }
+        | Expression::HasLabels { operand, .. }
+        | Expression::Cast { operand, .. } => check_expr_vars_defined(&operand.value, known_vars),
+        Expression::Index { base, index } => {
+            check_expr_vars_defined(&base.value, known_vars)?;
+            check_expr_vars_defined(&index.value, known_vars)
+        }
+        Expression::Binary { left, right, .. } => {
+            check_expr_vars_defined(&left.value, known_vars)?;
+            check_expr_vars_defined(&right.value, known_vars)
+        }
+        Expression::Function { arguments, .. } => {
+            for arg in arguments {
+                check_expr_vars_defined(&arg.value, known_vars)?;
+            }
+            Ok(())
+        }
+        Expression::List(items) => {
+            for item in items {
+                check_expr_vars_defined(&item.value, known_vars)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn eval_mutation_with(
@@ -201,8 +356,84 @@ fn eval_mutation_with(
     with_proj: &ProjectionClause,
     incoming: &[HashMap<String, BoundValue>],
     params: &Parameters,
-    _options: LowerOptions,
+    options: LowerOptions,
 ) -> Result<Vec<HashMap<String, BoundValue>>> {
+    let has_agg = with_proj.items.iter().any(|i| {
+        matches!(
+            i,
+            turso_graph_cypher::ProjectionItem::Expression { expression, .. }
+                if contains_aggregate(&expression.value)
+        )
+    });
+    if has_agg || with_proj.distinct || !with_proj.order_by.is_empty() {
+        let (rows, _) =
+            eval_mutation_return(conn, graph, graph_id, with_proj, incoming, params, options)?;
+        enum ColKind {
+            Node,
+            Edge,
+            Scalar,
+        }
+        let mut col_meta: Vec<(String, ColKind)> = Vec::new();
+        for (idx, item) in with_proj.items.iter().enumerate() {
+            match item {
+                turso_graph_cypher::ProjectionItem::All(_) => {
+                    let mut names: Vec<String> = incoming
+                        .first()
+                        .map(|b| b.keys().cloned().collect())
+                        .unwrap_or_default();
+                    names.sort();
+                    for name in names {
+                        let kind = match incoming.iter().find_map(|b| b.get(&name)) {
+                            Some(BoundValue::Node(_)) => ColKind::Node,
+                            Some(BoundValue::Edge(_)) => ColKind::Edge,
+                            _ => ColKind::Scalar,
+                        };
+                        col_meta.push((name, kind));
+                    }
+                }
+                turso_graph_cypher::ProjectionItem::Expression { expression, alias } => {
+                    let key =
+                        alias.as_ref().map(|a| a.value.clone()).unwrap_or_else(
+                            || match &expression.value {
+                                Expression::Variable(v) => v.clone(),
+                                _ => format!("c{idx}"),
+                            },
+                        );
+                    let kind = if let Expression::Variable(v) = &expression.value {
+                        match incoming.iter().find_map(|b| b.get(v)) {
+                            Some(BoundValue::Node(_)) => ColKind::Node,
+                            Some(BoundValue::Edge(_)) => ColKind::Edge,
+                            _ => ColKind::Scalar,
+                        }
+                    } else {
+                        ColKind::Scalar
+                    };
+                    col_meta.push((key, kind));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut next = HashMap::new();
+            for ((key, kind), val) in col_meta.iter().zip(row) {
+                let bound = match (kind, &val) {
+                    (ColKind::Node, Value::Numeric(Numeric::Integer(id))) => BoundValue::Node(*id),
+                    (ColKind::Edge, Value::Numeric(Numeric::Integer(id))) => BoundValue::Edge(*id),
+                    _ => BoundValue::Scalar(val),
+                };
+                next.insert(key.clone(), bound);
+            }
+            if let Some(pred) = &with_proj.predicate {
+                let cond = eval_scalar_expr(conn, graph, graph_id, &pred.value, &next, params)?;
+                if !value_is_truthy(&cond) {
+                    continue;
+                }
+            }
+            out.push(next);
+        }
+        return Ok(out);
+    }
+
     let mut out = Vec::with_capacity(incoming.len());
     for binding in incoming {
         let mut next = HashMap::new();
@@ -621,23 +852,10 @@ fn exec_set_items(
     for item in items {
         match item {
             SetItem::Property { target, value } => {
-                let Some(entity) = binding.get(&target.variable.value) else {
-                    return Err(Error::catalog(format!(
-                        "unbound variable `{}` in SET",
-                        target.variable.value
-                    )));
-                };
-                let (table, entity_id) = match entity {
-                    BoundValue::Node(id) => (&nodes, *id),
-                    BoundValue::Edge(id) => (&edges, *id),
-                    BoundValue::Scalar(Value::Numeric(Numeric::Integer(id))) => (&nodes, *id),
-                    BoundValue::Scalar(Value::Null) => continue,
-                    BoundValue::Scalar(_) => {
-                        return Err(Error::catalog(format!(
-                            "variable `{}` is not a node or edge in SET",
-                            target.variable.value
-                        )));
-                    }
+                let Some((table, entity_id)) =
+                    resolve_property_target(conn, graph, graph_id, target, binding, params)?
+                else {
+                    continue;
                 };
                 let val_sql_val =
                     eval_scalar_expr(conn, graph, graph_id, &value.value, binding, params)?;
@@ -785,42 +1003,157 @@ fn exec_set_items(
     Ok(())
 }
 
+fn resolve_property_target(
+    conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
+    graph_id: i64,
+    target: &PropertyTarget,
+    binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
+) -> Result<Option<(String, i64)>> {
+    let nodes = owned_nodes_table(graph_id);
+    let edges = owned_edges_table(graph_id);
+    if let Some(entity_expr) = &target.entity {
+        if let Expression::Variable(v) = &entity_expr.value {
+            if let Some(bound) = binding.get(v) {
+                return match bound {
+                    BoundValue::Node(id) => Ok(Some((nodes, *id))),
+                    BoundValue::Edge(id) => Ok(Some((edges, *id))),
+                    BoundValue::Scalar(Value::Numeric(Numeric::Integer(id))) => {
+                        Ok(Some((nodes, *id)))
+                    }
+                    BoundValue::Scalar(Value::Null) => Ok(None),
+                    BoundValue::Scalar(_) => Err(Error::catalog(format!(
+                        "variable `{v}` is not a node or edge"
+                    ))),
+                };
+            }
+        }
+        let val = eval_scalar_expr(conn, graph, graph_id, &entity_expr.value, binding, params)?;
+        return match val {
+            Value::Null => Ok(None),
+            Value::Numeric(Numeric::Integer(id)) => {
+                // Check whether `id` belongs to edges or nodes (nodes first).
+                let mut chk = conn.prepare_internal(format!("SELECT 1 FROM {nodes} WHERE id = ?1"))?;
+                chk.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(id))?;
+                if !chk.run_collect_rows()?.is_empty() {
+                    Ok(Some((nodes, id)))
+                } else {
+                    Ok(Some((edges, id)))
+                }
+            }
+            _ => Err(Error::cypher(
+                crate::error::STATUS_DATA_EXCEPTION,
+                "InvalidArgumentType: property update target must evaluate to a node or relationship",
+            )),
+        };
+    }
+    let Some(entity) = binding.get(&target.variable.value) else {
+        return Err(Error::catalog(format!(
+            "unbound variable `{}` in property update",
+            target.variable.value
+        )));
+    };
+    match entity {
+        BoundValue::Node(id) => Ok(Some((nodes, *id))),
+        BoundValue::Edge(id) => Ok(Some((edges, *id))),
+        BoundValue::Scalar(Value::Numeric(Numeric::Integer(id))) => Ok(Some((nodes, *id))),
+        BoundValue::Scalar(Value::Null) => Ok(None),
+        BoundValue::Scalar(_) => Err(Error::catalog(format!(
+            "variable `{}` is not a node or edge",
+            target.variable.value
+        ))),
+    }
+}
+
 fn exec_remove(
     conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
     graph_id: i64,
     clause: &RemoveClause,
     binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
 ) -> Result<()> {
     let nodes = owned_nodes_table(graph_id);
-    let edges = owned_edges_table(graph_id);
-    for target in &clause.items {
-        let (table, entity_id) = match binding.get(&target.variable.value) {
-            Some(BoundValue::Node(id)) => (&nodes, *id),
-            Some(BoundValue::Edge(id)) => (&edges, *id),
-            Some(BoundValue::Scalar(Value::Null)) => continue,
-            _ => {
-                return Err(Error::catalog(format!(
-                    "unbound variable `{}` in REMOVE",
-                    target.variable.value
-                )));
+    let labels_tbl = owned_labels_table(graph_id);
+    for item in &clause.items {
+        match item {
+            RemoveItem::Property(target) => {
+                let Some((table, entity_id)) =
+                    resolve_property_target(conn, graph, graph_id, target, binding, params)?
+                else {
+                    continue;
+                };
+                let path = format!("$.{}", target.property.value);
+                let mut stmt = conn.prepare_internal(format!(
+                    "UPDATE {table} SET props = jsonb_remove(props, ?1) WHERE id = ?2"
+                ))?;
+                stmt.bind_at(NonZeroUsize::new(1).expect("1"), Value::build_text(path))?;
+                stmt.bind_at(NonZeroUsize::new(2).expect("2"), Value::from_i64(entity_id))?;
+                stmt.run_ignore_rows()?;
             }
-        };
-        let path = format!("$.{}", target.property.value);
-        let mut stmt = conn.prepare_internal(format!(
-            "UPDATE {table} SET props = jsonb_remove(props, ?1) WHERE id = ?2"
-        ))?;
-        stmt.bind_at(NonZeroUsize::new(1).expect("1"), Value::build_text(path))?;
-        stmt.bind_at(NonZeroUsize::new(2).expect("2"), Value::from_i64(entity_id))?;
-        stmt.run_ignore_rows()?;
+            RemoveItem::Labels { variable, labels } => {
+                let node_id = match binding.get(&variable.value) {
+                    Some(BoundValue::Node(id)) => *id,
+                    Some(BoundValue::Scalar(Value::Numeric(Numeric::Integer(id)))) => *id,
+                    Some(BoundValue::Scalar(Value::Null)) => continue,
+                    _ => {
+                        return Err(Error::catalog(format!(
+                            "REMOVE labels requires bound node `{}`",
+                            variable.value
+                        )));
+                    }
+                };
+                let remove_set: std::collections::HashSet<&str> =
+                    labels.iter().map(|l| l.value.as_str()).collect();
+                for lbl in labels {
+                    let mut del = conn.prepare_internal(format!(
+                        "DELETE FROM {labels_tbl} WHERE label = ?1 AND nid = ?2"
+                    ))?;
+                    del.bind_at(
+                        NonZeroUsize::new(1).expect("1"),
+                        Value::build_text(lbl.value.clone()),
+                    )?;
+                    del.bind_at(NonZeroUsize::new(2).expect("2"), Value::from_i64(node_id))?;
+                    del.run_ignore_rows()?;
+                }
+                let mut cur_q = conn
+                    .prepare_internal(format!("SELECT json(labels) FROM {nodes} WHERE id = ?1"))?;
+                cur_q.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(node_id))?;
+                let mut existing: Vec<String> = cur_q
+                    .run_collect_rows()?
+                    .into_iter()
+                    .next()
+                    .and_then(|r| r.into_iter().next())
+                    .and_then(|v| match v {
+                        Value::Text(t) => serde_json::from_str::<Vec<String>>(t.as_str()).ok(),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                existing.retain(|lbl| !remove_set.contains(lbl.as_str()));
+                let json_arr = serde_json::to_string(&existing).unwrap_or_else(|_| "[]".to_owned());
+                let mut upd = conn.prepare_internal(format!(
+                    "UPDATE {nodes} SET labels = jsonb(?1) WHERE id = ?2"
+                ))?;
+                upd.bind_at(
+                    NonZeroUsize::new(1).expect("1"),
+                    Value::build_text(json_arr),
+                )?;
+                upd.bind_at(NonZeroUsize::new(2).expect("2"), Value::from_i64(node_id))?;
+                upd.run_ignore_rows()?;
+            }
+        }
     }
     Ok(())
 }
 
 fn exec_delete(
     conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
     graph_id: i64,
     clause: &DeleteClause,
     binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
 ) -> Result<()> {
     let nodes = owned_nodes_table(graph_id);
     let labels = owned_labels_table(graph_id);
@@ -831,66 +1164,177 @@ fn exec_delete(
         .get_btree_table(NamespaceId::ROOT, &roles_tbl)
         .is_some();
 
-    for var in &clause.variables {
-        let Some(entity) = binding.get(&var.value) else {
-            continue;
-        };
-        match entity {
-            BoundValue::Scalar(_) => {}
-            BoundValue::Edge(edge_id) => {
-                if has_roles_tbl {
-                    let mut del_r =
-                        conn.prepare_internal(format!("DELETE FROM {roles_tbl} WHERE eid = ?1"))?;
-                    del_r.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*edge_id))?;
-                    del_r.run_ignore_rows()?;
-                }
-                let mut del =
-                    conn.prepare_internal(format!("DELETE FROM {edges} WHERE id = ?1"))?;
-                del.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*edge_id))?;
-                del.run_ignore_rows()?;
-            }
-            BoundValue::Node(node_id) => {
-                if clause.detach {
-                    if has_roles_tbl {
-                        let mut del_r = conn
-                            .prepare_internal(format!("DELETE FROM {roles_tbl} WHERE nid = ?1"))?;
-                        del_r
-                            .bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*node_id))?;
-                        del_r.run_ignore_rows()?;
-                    }
-                    let mut del_edges = conn.prepare_internal(format!(
-                        "DELETE FROM {edges} WHERE src = ?1 OR dst = ?1"
-                    ))?;
-                    del_edges
-                        .bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*node_id))?;
-                    del_edges.run_ignore_rows()?;
-                } else {
-                    let mut check = conn.prepare_internal(format!(
-                        "SELECT 1 FROM {edges} WHERE src = ?1 OR dst = ?1 LIMIT 1"
-                    ))?;
-                    check.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*node_id))?;
-                    if !check.run_collect_rows()?.is_empty() {
-                        return Err(Error::cypher(
-                            crate::error::STATUS_CONSTRAINT_VIOLATION,
-                            format!(
-                                "cannot DELETE node {node_id} with existing relationships; use DETACH DELETE"
-                            ),
-                        ));
-                    }
-                }
-                let mut del_lbl =
-                    conn.prepare_internal(format!("DELETE FROM {labels} WHERE nid = ?1"))?;
-                del_lbl.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*node_id))?;
-                del_lbl.run_ignore_rows()?;
+    let mut edges_to_delete: Vec<i64> = Vec::new();
+    let mut nodes_to_delete: Vec<i64> = Vec::new();
 
-                let mut del_node =
-                    conn.prepare_internal(format!("DELETE FROM {nodes} WHERE id = ?1"))?;
-                del_node.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*node_id))?;
-                del_node.run_ignore_rows()?;
+    for expr in &clause.expressions {
+        if let Expression::Variable(var) = &expr.value {
+            match binding.get(var) {
+                Some(BoundValue::Edge(eid)) => {
+                    edges_to_delete.push(*eid);
+                    continue;
+                }
+                Some(BoundValue::Node(nid)) => {
+                    nodes_to_delete.push(*nid);
+                    continue;
+                }
+                Some(BoundValue::Scalar(val)) => {
+                    collect_delete_targets_from_value(
+                        conn,
+                        &nodes,
+                        &edges,
+                        val,
+                        &mut nodes_to_delete,
+                        &mut edges_to_delete,
+                    )?;
+                    continue;
+                }
+                None => continue,
             }
         }
+        let val = eval_scalar_expr(conn, graph, graph_id, &expr.value, binding, params)?;
+        collect_delete_targets_from_value(
+            conn,
+            &nodes,
+            &edges,
+            &val,
+            &mut nodes_to_delete,
+            &mut edges_to_delete,
+        )?;
+    }
+
+    for edge_id in edges_to_delete {
+        if has_roles_tbl {
+            let mut del_r =
+                conn.prepare_internal(format!("DELETE FROM {roles_tbl} WHERE eid = ?1"))?;
+            del_r.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(edge_id))?;
+            del_r.run_ignore_rows()?;
+        }
+        let mut del = conn.prepare_internal(format!("DELETE FROM {edges} WHERE id = ?1"))?;
+        del.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(edge_id))?;
+        del.run_ignore_rows()?;
+    }
+
+    for node_id in nodes_to_delete {
+        if clause.detach {
+            if has_roles_tbl {
+                let mut del_r =
+                    conn.prepare_internal(format!("DELETE FROM {roles_tbl} WHERE nid = ?1"))?;
+                del_r.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(node_id))?;
+                del_r.run_ignore_rows()?;
+            }
+            let mut del_edges =
+                conn.prepare_internal(format!("DELETE FROM {edges} WHERE src = ?1 OR dst = ?1"))?;
+            del_edges.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(node_id))?;
+            del_edges.run_ignore_rows()?;
+        } else {
+            let mut check = conn.prepare_internal(format!(
+                "SELECT 1 FROM {edges} WHERE src = ?1 OR dst = ?1 LIMIT 1"
+            ))?;
+            check.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(node_id))?;
+            if !check.run_collect_rows()?.is_empty() {
+                return Err(Error::cypher(
+                    crate::error::STATUS_CONSTRAINT_VIOLATION,
+                    format!(
+                        "cannot DELETE node {node_id} with existing relationships; use DETACH DELETE"
+                    ),
+                ));
+            }
+        }
+        let mut del_lbl = conn.prepare_internal(format!("DELETE FROM {labels} WHERE nid = ?1"))?;
+        del_lbl.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(node_id))?;
+        del_lbl.run_ignore_rows()?;
+
+        let mut del_node = conn.prepare_internal(format!("DELETE FROM {nodes} WHERE id = ?1"))?;
+        del_node.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(node_id))?;
+        del_node.run_ignore_rows()?;
     }
     Ok(())
+}
+
+fn collect_delete_targets_from_value(
+    conn: &Arc<Connection>,
+    nodes: &str,
+    edges: &str,
+    val: &Value,
+    nodes_out: &mut Vec<i64>,
+    edges_out: &mut Vec<i64>,
+) -> Result<()> {
+    match val {
+        Value::Null => Ok(()),
+        Value::Numeric(Numeric::Integer(id)) => {
+            let mut chk = conn.prepare_internal(format!("SELECT 1 FROM {nodes} WHERE id = ?1"))?;
+            chk.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*id))?;
+            if !chk.run_collect_rows()?.is_empty() {
+                nodes_out.push(*id);
+            } else {
+                let mut echk =
+                    conn.prepare_internal(format!("SELECT 1 FROM {edges} WHERE id = ?1"))?;
+                echk.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*id))?;
+                if !echk.run_collect_rows()?.is_empty() {
+                    edges_out.push(*id);
+                }
+            }
+            Ok(())
+        }
+        Value::Text(txt) => {
+            if let Ok(json) = serde_json::from_str::<JsonValue>(txt.as_str()) {
+                collect_delete_targets_from_json(conn, nodes, edges, &json, nodes_out, edges_out)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn collect_delete_targets_from_json(
+    conn: &Arc<Connection>,
+    nodes: &str,
+    edges: &str,
+    json: &JsonValue,
+    nodes_out: &mut Vec<i64>,
+    edges_out: &mut Vec<i64>,
+) -> Result<()> {
+    match json {
+        JsonValue::Null => Ok(()),
+        JsonValue::Number(n) => {
+            if let Some(id) = n.as_i64() {
+                collect_delete_targets_from_value(
+                    conn,
+                    nodes,
+                    edges,
+                    &Value::from_i64(id),
+                    nodes_out,
+                    edges_out,
+                )?;
+            }
+            Ok(())
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                collect_delete_targets_from_json(conn, nodes, edges, item, nodes_out, edges_out)?;
+            }
+            Ok(())
+        }
+        JsonValue::Object(map) => {
+            if let Some(JsonValue::Array(rels)) = map.get("relationships") {
+                for r in rels {
+                    if let Some(eid) = r.as_i64() {
+                        edges_out.push(eid);
+                    }
+                }
+            }
+            if let Some(JsonValue::Array(nds)) = map.get("nodes") {
+                for n in nds {
+                    if let Some(nid) = n.as_i64() {
+                        nodes_out.push(nid);
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Evaluates a mutation's `RETURN` clause through compiled `turso_ast` `SELECT`
@@ -912,8 +1356,14 @@ fn eval_mutation_return(
                 if contains_aggregate(&expression.value)
         )
     });
+    let has_grouping_key = proj.items.iter().any(|i| match i {
+        turso_graph_cypher::ProjectionItem::All(_) => true,
+        turso_graph_cypher::ProjectionItem::Expression { expression, .. } => {
+            !contains_aggregate(&expression.value)
+        }
+    });
     if bindings.is_empty() {
-        if has_agg {
+        if has_agg && !has_grouping_key {
             let mut scope = ExprScope::new(options, Some(graph));
             let mut cols = Vec::with_capacity(proj.items.len());
             let mut types = Vec::with_capacity(proj.items.len());
@@ -1193,9 +1643,24 @@ fn eval_mutation_return(
         scope.param_order = std::mem::take(&mut shared_param_order);
         scope.alias_seq = alias_seq;
 
-        let mut base = None;
+        let dummy = select_from_one(
+            None,
+            one_select(
+                false,
+                vec![result_col(lit_int(1), Some("_one"))],
+                None,
+                None,
+                None,
+            ),
+            Vec::new(),
+            None,
+        );
+        let base = Box::new(ast::SelectTable::Select {
+            select: dummy,
+            alias: Some(ast::As::As(crate::lower::ast_builder::name("_d"))),
+            lateral: false,
+        });
         let mut joins = Vec::new();
-        let mut conds = Vec::new();
 
         let mut sorted_vars = binding.iter().collect::<Vec<_>>();
         sorted_vars.sort_by(|a, b| a.0.cmp(b.0));
@@ -1210,12 +1675,7 @@ fn eval_mutation_return(
                     );
                     let tbl = table_ref(&nodes_tbl, Some(&alias));
                     let eq = bin(qual(&alias, "id"), ast::Operator::Equals, lit_int(*node_id));
-                    if base.is_none() {
-                        base = Some(tbl);
-                        conds.push(eq);
-                    } else {
-                        joins.push(crate::lower::ast_builder::join_inner(tbl, Some(eq)));
-                    }
+                    joins.push(crate::lower::ast_builder::join_left(tbl, eq));
                 }
                 BoundValue::Edge(edge_id) => {
                     scope.vars.insert(
@@ -1224,12 +1684,7 @@ fn eval_mutation_return(
                     );
                     let tbl = table_ref(&edges_tbl, Some(&alias));
                     let eq = bin(qual(&alias, "id"), ast::Operator::Equals, lit_int(*edge_id));
-                    if base.is_none() {
-                        base = Some(tbl);
-                        conds.push(eq);
-                    } else {
-                        joins.push(crate::lower::ast_builder::join_inner(tbl, Some(eq)));
-                    }
+                    joins.push(crate::lower::ast_builder::join_left(tbl, eq));
                 }
                 BoundValue::Scalar(val) => {
                     scope.vars.insert(
@@ -1276,8 +1731,11 @@ fn eval_mutation_return(
         shared_param_order = scope.param_order;
         alias_seq = scope.alias_seq;
 
-        let from = base.map(|select| ast::FromClause { select, joins });
-        row_selects.push(one_select(false, cols, from, and_all(conds), None));
+        let from = Some(ast::FromClause {
+            select: base,
+            joins,
+        });
+        row_selects.push(one_select(false, cols, from, None, None));
     }
 
     let mut iter = row_selects.into_iter();
@@ -1908,13 +2366,19 @@ fn check_create_or_merge_node<'a>(
                 ));
             }
         }
-        if !local_nodes.insert(name) && (!pat.labels.is_empty() || !pat.properties.is_empty()) {
+        if is_create
+            && !local_nodes.insert(name)
+            && (!pat.labels.is_empty() || !pat.properties.is_empty())
+        {
             return Err(Error::cypher(
                 crate::error::STATUS_SYNTAX_ERROR,
                 format!(
                     "VariableAlreadyBound: duplicate labels or properties on `{name}` in pattern"
                 ),
             ));
+        }
+        if !is_create {
+            local_nodes.insert(name);
         }
     }
     Ok(())

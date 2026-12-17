@@ -17,7 +17,7 @@ use crate::{
     Expression, ForeachClause, GraphDdl, Literal, MatchClause, MergeClause, NodeDecl, NodePattern,
     PathPattern, Pattern, PatternElement, ProjectionClause, ProjectionItem, PropertyTarget,
     QuantifierKind, Query, RelationDecl, RelationshipPattern, RelationshipRange, RemoveClause,
-    RoleArgument, RoleDecl, RolePattern, SetClause, SetItem, SortItem, Span, Spanned,
+    RemoveItem, RoleArgument, RoleDecl, RolePattern, SetClause, SetItem, SortItem, Span, Spanned,
     UnaryOperator, UnionBranch, UnwindClause,
 };
 
@@ -207,16 +207,46 @@ fn walk_merge(pair: Pair<'_, Rule>) -> Result<MergeClause, ParseError> {
 
 fn walk_property_target(pair: Pair<'_, Rule>) -> Result<PropertyTarget, ParseError> {
     let span = pair_span(&pair);
-    let mut identifiers = pair.into_inner();
-    let variable = identifiers
+    let mut parts = pair.into_inner();
+    let first = parts
         .next()
-        .ok_or_else(|| ParseError::at(span, "property target has no variable"))?;
-    let property = identifiers
-        .next()
+        .ok_or_else(|| ParseError::at(span, "property target has no base"))?;
+    let (variable, mut entity) = match first.as_rule() {
+        Rule::identifier => (walk_identifier(first), None),
+        Rule::expression => {
+            let expr = walk_expression(first)?;
+            let var_name = match &expr.value {
+                Expression::Variable(v) => v.clone(),
+                _ => String::new(),
+            };
+            (Spanned::new(var_name, expr.span), Some(Box::new(expr)))
+        }
+        rule => return Err(unexpected(&first, "property target base", rule)),
+    };
+    let props: Vec<Spanned<String>> = parts.map(walk_identifier).collect();
+    let (last_prop, prefix_props) = props
+        .split_last()
         .ok_or_else(|| ParseError::at(span, "property target has no property"))?;
+    for intermediate in prefix_props {
+        let base_expr = entity.unwrap_or_else(|| {
+            Box::new(Spanned::new(
+                Expression::Variable(variable.value.clone()),
+                variable.span,
+            ))
+        });
+        let combined = Span::new(base_expr.span.start, intermediate.span.end);
+        entity = Some(Box::new(Spanned::new(
+            Expression::Property {
+                entity: base_expr,
+                name: intermediate.clone(),
+            },
+            combined,
+        )));
+    }
     Ok(PropertyTarget {
-        variable: walk_identifier(variable),
-        property: walk_identifier(property),
+        variable,
+        entity,
+        property: last_prop.clone(),
     })
 }
 
@@ -273,8 +303,10 @@ fn walk_set_item(pair: Pair<'_, Rule>) -> Result<SetItem, ParseError> {
             let variable = Spanned::new(identifier_text(variable.as_str()), pair_span(&variable));
             let labels = inner
                 .flat_map(Pair::into_inner)
-                .filter(|label| label.as_rule() == Rule::identifier)
-                .map(|label| walk_identifier(label))
+                .filter(|label| {
+                    matches!(label.as_rule(), Rule::identifier | Rule::alias_identifier)
+                })
+                .map(walk_identifier)
                 .collect();
             Ok(SetItem::Labels { variable, labels })
         }
@@ -301,11 +333,35 @@ fn walk_set_item(pair: Pair<'_, Rule>) -> Result<SetItem, ParseError> {
 }
 
 fn walk_remove(pair: Pair<'_, Rule>) -> Result<RemoveClause, ParseError> {
-    let items = pair
-        .into_inner()
-        .filter(|item| item.as_rule() == Rule::property_target)
-        .map(walk_property_target)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut items = Vec::new();
+    for item in pair.into_inner() {
+        if item.as_rule() != Rule::remove_item {
+            continue;
+        }
+        let child = only_child(item)?;
+        match child.as_rule() {
+            Rule::property_target => items.push(RemoveItem::Property(walk_property_target(child)?)),
+            Rule::remove_label_item => {
+                let item_span = pair_span(&child);
+                let mut inner = child.into_inner();
+                let variable = inner
+                    .next()
+                    .ok_or_else(|| ParseError::at(item_span, "REMOVE label has no variable"))?;
+                let labels = inner
+                    .flat_map(Pair::into_inner)
+                    .filter(|lbl| {
+                        matches!(lbl.as_rule(), Rule::identifier | Rule::alias_identifier)
+                    })
+                    .map(walk_identifier)
+                    .collect();
+                items.push(RemoveItem::Labels {
+                    variable: walk_identifier(variable),
+                    labels,
+                });
+            }
+            rule => return Err(unexpected(&child, "REMOVE item", rule)),
+        }
+    }
     Ok(RemoveClause { items })
 }
 
@@ -314,12 +370,15 @@ fn walk_delete(pair: Pair<'_, Rule>) -> Result<DeleteClause, ParseError> {
         .clone()
         .into_inner()
         .any(|item| item.as_rule() == Rule::DETACH);
-    let variables = pair
+    let expressions = pair
         .into_inner()
-        .filter(|item| item.as_rule() == Rule::identifier)
-        .map(walk_identifier)
-        .collect();
-    Ok(DeleteClause { detach, variables })
+        .filter(|item| item.as_rule() == Rule::expression)
+        .map(walk_expression)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(DeleteClause {
+        detach,
+        expressions,
+    })
 }
 
 fn walk_unwind(pair: Pair<'_, Rule>) -> Result<UnwindClause, ParseError> {
@@ -349,7 +408,9 @@ fn walk_call(pair: Pair<'_, Rule>) -> Result<CallClause, ParseError> {
                 let name_span = pair_span(&child);
                 let joined = child
                     .into_inner()
-                    .filter(|item| item.as_rule() == Rule::identifier)
+                    .filter(|item| {
+                        matches!(item.as_rule(), Rule::identifier | Rule::alias_identifier)
+                    })
                     .map(|item| identifier_text(item.as_str()))
                     .collect::<Vec<_>>()
                     .join(".");
@@ -491,9 +552,9 @@ fn walk_relationship(pair: Pair<'_, Rule>) -> Result<RelationshipPattern, ParseE
     let span = pair_span(&pair);
     let child = only_child(pair)?;
     let direction = match child.as_rule() {
+        Rule::bidirectional_relationship | Rule::undirected_relationship => Direction::Both,
         Rule::incoming_relationship => Direction::Incoming,
         Rule::outgoing_relationship => Direction::Outgoing,
-        Rule::undirected_relationship => Direction::Both,
         rule => return Err(unexpected(&child, "relationship", rule)),
     };
     let mut variable = None;
@@ -762,6 +823,7 @@ fn walk_expression(pair: Pair<'_, Rule>) -> Result<Spanned<Expression>, ParseErr
         | Rule::multiplicative_expression
         | Rule::json_expression => walk_binary(pair)?,
         Rule::power_expression => walk_binary_right(pair)?,
+        Rule::unary_expression | Rule::json_rhs => walk_unary(pair)?,
         Rule::comparison_expression => walk_comparison(pair)?,
         Rule::not_expression => walk_not(pair)?,
         Rule::predicate_expression => walk_predicate(pair)?,
@@ -778,6 +840,7 @@ fn walk_expression(pair: Pair<'_, Rule>) -> Result<Spanned<Expression>, ParseErr
         Rule::NULL => Expression::Literal(Literal::Null),
         Rule::identifier => Expression::Variable(identifier_text(pair.as_str())),
         Rule::parameter => Expression::Parameter(pair.as_str()[1..].to_owned()),
+        Rule::typed_temporal_literal => walk_typed_temporal_literal(pair)?,
         Rule::function_call => walk_function(pair)?,
         Rule::case_expression => walk_case(pair)?,
         Rule::quantifier_expression => walk_quantifier(pair)?,
@@ -1178,12 +1241,17 @@ fn walk_predicate(pair: Pair<'_, Rule>) -> Result<Expression, ParseError> {
         let combined = Span::new(left.span.start, suffix_span.end);
         let suffix = only_child(suffix)?;
         let value = match suffix.as_rule() {
-            Rule::in_suffix | Rule::starts_suffix | Rule::ends_suffix | Rule::contains_suffix => {
+            Rule::in_suffix
+            | Rule::starts_suffix
+            | Rule::ends_suffix
+            | Rule::contains_suffix
+            | Rule::regex_suffix => {
                 let rule = suffix.as_rule();
                 let operator = match rule {
                     Rule::in_suffix => BinaryOperator::In,
                     Rule::starts_suffix => BinaryOperator::StartsWith,
                     Rule::ends_suffix => BinaryOperator::EndsWith,
+                    Rule::regex_suffix => BinaryOperator::RegexMatch,
                     _ => BinaryOperator::Contains,
                 };
                 let right = suffix
@@ -1213,7 +1281,9 @@ fn walk_predicate(pair: Pair<'_, Rule>) -> Result<Expression, ParseError> {
                 let labels = suffix
                     .into_inner()
                     .flat_map(Pair::into_inner)
-                    .filter(|item| item.as_rule() == Rule::identifier)
+                    .filter(|item| {
+                        matches!(item.as_rule(), Rule::identifier | Rule::alias_identifier)
+                    })
                     .map(walk_identifier)
                     .collect::<Vec<_>>();
                 Expression::HasLabels {
@@ -1254,7 +1324,9 @@ fn walk_postfix(pair: Pair<'_, Rule>) -> Result<Expression, ParseError> {
             Rule::cast_suffix => {
                 let name = suffix
                     .into_inner()
-                    .find(|item| item.as_rule() == Rule::identifier)
+                    .find(|item| {
+                        matches!(item.as_rule(), Rule::identifier | Rule::alias_identifier)
+                    })
                     .ok_or_else(|| ParseError::at(suffix_span, "cast has no type name"))?;
                 Expression::Cast {
                     operand: Box::new(expression),
@@ -1354,6 +1426,128 @@ fn qualified_call_name(target: &Spanned<Expression>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn walk_unary(pair: Pair<'_, Rule>) -> Result<Expression, ParseError> {
+    let span = pair_span(&pair);
+    let mut signs = Vec::new();
+    let mut operand_pair = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::unary_sign => signs.push((child.as_str() == "-", pair_span(&child))),
+            _ => operand_pair = Some(child),
+        }
+    }
+    let operand_pair = operand_pair.ok_or_else(|| ParseError::at(span, "unary has no operand"))?;
+    if signs.is_empty() {
+        return Ok(walk_expression(operand_pair)?.value);
+    }
+    // Fold a single leading `-` directly into a numeric literal so `-9223372036854775808`
+    // (`i64::MIN`) and negative literal AST consumers work without overflow.
+    if signs.len() == 1 && signs[0].0 {
+        if let Some(lit) = try_walk_negated_numeric(&operand_pair, span)? {
+            return Ok(Expression::Literal(lit));
+        }
+    }
+    let mut expr = walk_expression(operand_pair)?;
+    for (is_neg, sign_span) in signs.into_iter().rev() {
+        let combined = Span::new(sign_span.start, expr.span.end);
+        expr = Spanned::new(
+            Expression::Unary {
+                operator: if is_neg {
+                    UnaryOperator::Negate
+                } else {
+                    UnaryOperator::Plus
+                },
+                operand: Box::new(expr),
+            },
+            combined,
+        );
+    }
+    Ok(expr.value)
+}
+
+fn try_walk_negated_numeric(
+    json_pair: &Pair<'_, Rule>,
+    full_span: Span,
+) -> Result<Option<Literal>, ParseError> {
+    let mut cur = json_pair.clone();
+    loop {
+        let children: Vec<_> = cur.clone().into_inner().collect();
+        match cur.as_rule() {
+            Rule::json_expression | Rule::postfix_expression => {
+                if children.len() != 1 {
+                    return Ok(None);
+                }
+                cur = children.into_iter().next().expect("len 1");
+            }
+            Rule::primary_expression | Rule::literal => {
+                if children.len() != 1 {
+                    return Ok(None);
+                }
+                cur = children.into_iter().next().expect("len 1");
+            }
+            Rule::integer => {
+                let text = format!("-{}", cur.as_str().replace('_', ""));
+                let val: i64 = text.parse().map_err(|_| {
+                    ParseError::at(
+                        full_span,
+                        "integer literal is outside the supported i64 range",
+                    )
+                })?;
+                return Ok(Some(Literal::Integer(val)));
+            }
+            Rule::hex_integer | Rule::octal_integer => {
+                let radix = if cur.as_rule() == Rule::hex_integer {
+                    16
+                } else {
+                    8
+                };
+                let digits = &cur.as_str()[2..];
+                let val = i64::from_str_radix(&format!("-{digits}"), radix).map_err(|_| {
+                    ParseError::at(
+                        full_span,
+                        "integer literal is outside the supported i64 range",
+                    )
+                })?;
+                return Ok(Some(Literal::Integer(val)));
+            }
+            Rule::real => {
+                let text = format!("-{}", cur.as_str());
+                let val: f64 = text
+                    .parse()
+                    .map_err(|_| ParseError::at(full_span, "invalid floating-point literal"))?;
+                return Ok(Some(Literal::Real(val)));
+            }
+            _ => return Ok(None),
+        }
+    }
+}
+
+fn walk_typed_temporal_literal(pair: Pair<'_, Rule>) -> Result<Expression, ParseError> {
+    let span = pair_span(&pair);
+    let mut inner = pair.into_inner();
+    let kind_pair = inner
+        .next()
+        .ok_or_else(|| ParseError::at(span, "temporal literal has no kind"))?;
+    let str_pair = inner
+        .next()
+        .ok_or_else(|| ParseError::at(span, "temporal literal has no string"))?;
+    let name = Spanned::new(
+        kind_pair.as_str().to_ascii_lowercase(),
+        pair_span(&kind_pair),
+    );
+    let arg_span = pair_span(&str_pair);
+    let arg = Spanned::new(
+        Expression::Literal(Literal::Text(parse_string(&str_pair)?)),
+        arg_span,
+    );
+    Ok(Expression::Function {
+        name,
+        arguments: vec![arg],
+        distinct: false,
+        star: false,
+    })
 }
 
 fn walk_function(pair: Pair<'_, Rule>) -> Result<Expression, ParseError> {
@@ -1901,12 +2095,18 @@ mod tests {
         let Clause::Remove(remove) = &query.clauses[2].value else {
             panic!("expected REMOVE")
         };
-        assert_eq!(remove.items[0].property.value, "old");
+        let RemoveItem::Property(rem_prop) = &remove.items[0] else {
+            panic!("expected REMOVE property");
+        };
+        assert_eq!(rem_prop.property.value, "old");
         let Clause::Delete(delete) = &query.clauses[3].value else {
             panic!("expected DELETE")
         };
         assert!(delete.detach);
-        assert_eq!(delete.variables[0].value, "n");
+        assert_eq!(
+            delete.expressions[0].value,
+            Expression::Variable("n".to_owned())
+        );
     }
 
     #[test]

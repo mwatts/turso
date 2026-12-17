@@ -20,6 +20,7 @@ fts = ["turso_core/fts"]
 [dependencies]
 chrono = { workspace = true, features = ["clock", "std"] }
 parking_lot = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

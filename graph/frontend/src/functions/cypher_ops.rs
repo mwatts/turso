@@ -872,6 +872,29 @@ pub(super) fn cypher_compare(args: &[Value]) -> Result<Value> {
     Ok(Value::from_i64(i64::from(matched)))
 }
 
+pub(super) fn cypher_regex_match(args: &[Value]) -> Result<Value> {
+    let (Some(left), Some(right)) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(left, Value::Null) || matches!(right, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let (Value::Text(input), Value::Text(pattern)) = (left, right) else {
+        return Ok(Value::Null);
+    };
+    let anchored = format!("^(?:{})$", pattern.as_str());
+    let re = regex::Regex::new(&anchored).map_err(|err| {
+        cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            format!(
+                "InvalidRegex: invalid regular expression `{}`: {err}",
+                pattern.as_str()
+            ),
+        )
+    })?;
+    Ok(Value::from_i64(i64::from(re.is_match(input.as_str()))))
+}
+
 fn cypher_json_cmp(a: &JsonValue, b: &JsonValue) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (JsonValue::Null, _) | (_, JsonValue::Null) => None,

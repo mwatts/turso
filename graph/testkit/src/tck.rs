@@ -300,12 +300,16 @@ fn expanded_steps(
 }
 
 fn substitute(value: &str, template: &Regex, substitutions: &HashMap<&str, &str>) -> String {
+    if substitutions.is_empty() {
+        return value.to_owned();
+    }
     template
         .replace_all(value, |captures: &regex::Captures<'_>| {
             substitutions
                 .get(captures.get(1).expect("capture exists").as_str())
                 .copied()
-                .unwrap_or_default()
+                .unwrap_or_else(|| captures.get(0).expect("full match exists").as_str())
+                .to_owned()
         })
         .into_owned()
 }

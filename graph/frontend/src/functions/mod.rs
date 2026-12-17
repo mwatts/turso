@@ -59,8 +59,9 @@ pub(crate) const FUNC_CYPHER_CAST_LIST: FunctionId = FunctionId(27);
 pub(crate) const FUNC_CYPHER_INDEX: FunctionId = FunctionId(28);
 pub(crate) const FUNC_CYPHER_CAST: FunctionId = FunctionId(29);
 pub(crate) const FUNC_CYPHER_COMPARE: FunctionId = FunctionId(30);
+pub(crate) const FUNC_CYPHER_REGEX_MATCH: FunctionId = FunctionId(31);
 
-pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 30] = [
+pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 31] = [
     CypherFuncSpec {
         id: FUNC_DURATION_MAKE,
         name: "duration_make",
@@ -301,6 +302,14 @@ pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 30] = [
         strict: false,
         leakproof: false,
     },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_REGEX_MATCH,
+        name: "cypher_regex_match",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
 ];
 
 pub(crate) fn spec_by_id(id: FunctionId) -> Option<&'static CypherFuncSpec> {
@@ -340,6 +349,7 @@ pub(crate) fn eval_function(id: FunctionId, args: &[Value]) -> Result<Value> {
         FUNC_CYPHER_INDEX => cypher_ops::cypher_index(args),
         FUNC_CYPHER_CAST => cypher_ops::cypher_cast(args),
         FUNC_CYPHER_COMPARE => cypher_ops::cypher_compare(args),
+        FUNC_CYPHER_REGEX_MATCH => cypher_ops::cypher_regex_match(args),
         other => Err(crate::error::cypher_limbo_error(
             crate::error::STATUS_INTERNAL_ERROR,
             format!("unknown graph function id {}", other.0),

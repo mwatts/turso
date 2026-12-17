@@ -13,9 +13,9 @@ use crate::functions::{
     FUNC_CYPHER_ADD, FUNC_CYPHER_CAST, FUNC_CYPHER_CAST_LIST, FUNC_CYPHER_COMPARE,
     FUNC_CYPHER_CONCAT, FUNC_CYPHER_DIV, FUNC_CYPHER_EQUALS, FUNC_CYPHER_INDEX,
     FUNC_CYPHER_IS_EMPTY, FUNC_CYPHER_JSON_OP, FUNC_CYPHER_PROP_GET, FUNC_CYPHER_RANGE,
-    FUNC_CYPHER_REVERSE, FUNC_CYPHER_SUB, FUNC_DATETIME_ADD_DURATION, FUNC_DATETIME_SUB_DURATION,
-    FUNC_DURATION_BETWEEN, FUNC_DURATION_MAKE, FUNC_DURATION_PARSE, FUNC_SPLIT, FUNC_TEMPORAL_MAKE,
-    FUNC_TEMPORAL_NOW, FUNC_TEMPORAL_PARSE, FUNC_TEMPORAL_TRUNCATE,
+    FUNC_CYPHER_REGEX_MATCH, FUNC_CYPHER_REVERSE, FUNC_CYPHER_SUB, FUNC_DATETIME_ADD_DURATION,
+    FUNC_DATETIME_SUB_DURATION, FUNC_DURATION_BETWEEN, FUNC_DURATION_MAKE, FUNC_DURATION_PARSE,
+    FUNC_SPLIT, FUNC_TEMPORAL_MAKE, FUNC_TEMPORAL_NOW, FUNC_TEMPORAL_PARSE, FUNC_TEMPORAL_TRUNCATE,
 };
 use crate::lower::ast_builder::{
     and_all, bin, cte, exists, fn_call, fn_call_star, fn_call_with_distinct, id, is_not_null,
@@ -175,6 +175,8 @@ pub(crate) fn lower_expr(expr: &Expression, scope: &mut ExprScope<'_>) -> Result
             let inner = lower_expr(&operand.value, scope)?;
             Ok(match operator {
                 UnaryOperator::Not => unary(ast::UnaryOperator::Not, inner),
+                UnaryOperator::Negate => unary(ast::UnaryOperator::Negative, inner),
+                UnaryOperator::Plus => inner,
                 UnaryOperator::IsNull => is_null(inner),
                 UnaryOperator::IsNotNull => is_not_null(inner),
             })
@@ -338,6 +340,7 @@ pub(crate) fn infer_expr_type(
                 | BinaryOperator::StartsWith
                 | BinaryOperator::EndsWith
                 | BinaryOperator::Contains
+                | BinaryOperator::RegexMatch
                 | BinaryOperator::JsonExists
                 | BinaryOperator::JsonExistsAny
                 | BinaryOperator::JsonExistsAll
@@ -931,6 +934,11 @@ fn lower_binary(
                 ast::Operator::Greater,
                 lit_int(0),
             ))
+        }
+        BinaryOperator::RegexMatch => {
+            let l = lower_expr(left, scope)?;
+            let r = lower_expr(right, scope)?;
+            Ok(scope.cypher_call(FUNC_CYPHER_REGEX_MATCH, "cypher_regex_match", vec![l, r]))
         }
         BinaryOperator::In => {
             let l = lower_expr(left, scope)?;
