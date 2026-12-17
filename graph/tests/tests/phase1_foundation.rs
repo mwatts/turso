@@ -79,6 +79,74 @@ fn dialect_host_bootstrap_catalog_protection_and_reopen() {
     assert_eq!(created.name, "social");
     assert!(created.owned);
     assert_eq!(created.sources.len(), 2);
+    assert_eq!(created.owned_nodes_table(), "g_social_nodes");
+    assert_eq!(created.owned_labels_table(), "g_social_labels");
+    assert_eq!(created.owned_edges_table(), "g_social_edges");
+    assert!(!turso_core::schema::is_system_table(
+        &created.owned_nodes_table()
+    ));
+    assert!(!turso_core::schema::is_system_table(
+        &created.owned_labels_table()
+    ));
+    assert!(!turso_core::schema::is_system_table(
+        &created.owned_edges_table()
+    ));
+
+    // User graph tables are directly readable by SQL and included in ANALYZE.
+    conn.execute_cypher(
+        "social",
+        "CREATE (:Person {name: 'Ada'})-[:KNOWS]->(:Person {name: 'Bob'})",
+    )
+    .unwrap();
+    {
+        let mut direct_sql = conn
+            .prepare_sqlite("SELECT count(*) FROM g_social_nodes")
+            .unwrap();
+        let direct_rows = direct_sql.run_collect_rows().unwrap();
+        assert_eq!(direct_rows[0][0], Value::from_i64(2));
+        let mut direct_labels = conn
+            .prepare_sqlite("SELECT count(*) FROM g_social_labels WHERE label = 'Person'")
+            .unwrap();
+        assert_eq!(
+            direct_labels.run_collect_rows().unwrap()[0][0],
+            Value::from_i64(2)
+        );
+        let mut analyze_stmt = conn.prepare_sqlite("ANALYZE").unwrap();
+        analyze_stmt.run_ignore_rows().unwrap();
+        let mut stat_stmt = conn
+            .prepare_sqlite("SELECT count(*) FROM sqlite_stat1 WHERE tbl IN ('g_social_nodes', 'g_social_labels', 'g_social_edges')")
+            .unwrap();
+        let stat_rows = stat_stmt.run_collect_rows().unwrap();
+        assert!(
+            matches!(stat_rows[0][0], Value::Numeric(turso_core::Numeric::Integer(n)) if n >= 3)
+        );
+    }
+
+    // Multiple graphs (including colliding sanitized slugs) get distinct user tables.
+    let g_dash = conn.create_owned_graph("my-graph", false).unwrap();
+    let g_under = conn.create_owned_graph("my_graph", false).unwrap();
+    assert_eq!(g_dash.owned_nodes_table(), "g_my_graph_nodes");
+    assert_ne!(g_under.owned_nodes_table(), g_dash.owned_nodes_table());
+    assert!(g_under.owned_nodes_table().starts_with("g_my_graph_"));
+    assert!(g_under.owned_nodes_table().ends_with("_nodes"));
+    conn.execute_cypher("my-graph", "CREATE (:A {v: 1})")
+        .unwrap();
+    conn.execute_cypher("my_graph", "CREATE (:B {v: 2})")
+        .unwrap();
+    assert_eq!(
+        conn.execute_cypher("my-graph", "MATCH (n:A) RETURN n.v")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        conn.execute_cypher("my_graph", "MATCH (n:B) RETURN n.v")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(conn.drop_graph("my-graph").unwrap());
+    assert!(conn.drop_graph("my_graph").unwrap());
 
     conn.upsert_extension(created.id, "semantic", "v1", br#"{"version":1}"#)
         .unwrap();

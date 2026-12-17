@@ -2,10 +2,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use thiserror::Error;
 use turso_core::{Connection, DatabaseOpts, MemoryIO, OpenFlags, Value};
-use turso_graph_frontend::{
-    owned_edges_table, owned_labels_table, owned_nodes_table, strip_explain_prefix,
-    GraphConnection, Parameters, QueryResult,
-};
+use turso_graph_frontend::{strip_explain_prefix, GraphConnection, Parameters, QueryResult};
 use turso_graph_ir as ir;
 
 use crate::{
@@ -234,7 +231,9 @@ fn build_fixture_with_io(
         .create_owned_graph("social", true)
         .map_err(|error| RunnerError::Fixture(error.to_string()))?;
     let connection = graph_conn.inner().clone();
-    let gid = registered.id.get() as i64;
+    let nodes_table = registered.owned_nodes_table();
+    let labels_table = registered.owned_labels_table();
+    let edges_table = registered.owned_edges_table();
     let session = TestSession {
         conn: graph_conn,
         graph_name: registered.name,
@@ -245,9 +244,9 @@ fn build_fixture_with_io(
         connection,
         session,
         graph_id: registered.id,
-        nodes_table: owned_nodes_table(gid),
-        labels_table: owned_labels_table(gid),
-        edges_table: owned_edges_table(gid),
+        nodes_table,
+        labels_table,
+        edges_table,
     })
 }
 

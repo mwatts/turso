@@ -13,9 +13,6 @@ use turso_graph_cypher::{
 
 use crate::error::{Error, Result};
 use crate::params::Parameters;
-use crate::schema_init::{
-    owned_edges_table, owned_labels_table, owned_nodes_table, owned_roles_table,
-};
 use crate::schema_state::RegisteredGraph;
 
 use super::create_merge::{ensure_owned_roles_table, resolve_role_player_id};
@@ -124,9 +121,9 @@ pub(super) fn exec_set_items(
     binding: &HashMap<String, BoundValue>,
     params: &Parameters,
 ) -> Result<()> {
-    let nodes = owned_nodes_table(graph_id);
-    let labels = owned_labels_table(graph_id);
-    let edges = owned_edges_table(graph_id);
+    let nodes = graph.owned_nodes_table();
+    let labels = graph.owned_labels_table();
+    let edges = graph.owned_edges_table();
 
     for item in items {
         match item {
@@ -244,8 +241,8 @@ pub(super) fn exec_set_items(
                         relation.value
                     )));
                 };
-                ensure_owned_roles_table(conn, graph_id)?;
-                let roles_tbl = owned_roles_table(graph_id);
+                ensure_owned_roles_table(conn, graph)?;
+                let roles_tbl = graph.owned_roles_table();
                 for arg in roles {
                     let nid = resolve_role_player_id(
                         conn,
@@ -290,8 +287,8 @@ fn resolve_property_target(
     binding: &HashMap<String, BoundValue>,
     params: &Parameters,
 ) -> Result<Option<(String, i64)>> {
-    let nodes = owned_nodes_table(graph_id);
-    let edges = owned_edges_table(graph_id);
+    let nodes = graph.owned_nodes_table();
+    let edges = graph.owned_edges_table();
     if let Some(entity_expr) = &target.entity {
         if let Expression::Variable(v) = &entity_expr.value {
             if let Some(bound) = binding.get(v) {
@@ -353,8 +350,8 @@ pub(super) fn exec_remove(
     binding: &HashMap<String, BoundValue>,
     params: &Parameters,
 ) -> Result<()> {
-    let nodes = owned_nodes_table(graph_id);
-    let labels_tbl = owned_labels_table(graph_id);
+    let nodes = graph.owned_nodes_table();
+    let labels_tbl = graph.owned_labels_table();
     for item in &clause.items {
         match item {
             RemoveItem::Property(target) => {
@@ -434,10 +431,10 @@ pub(super) fn exec_delete(
     binding: &HashMap<String, BoundValue>,
     params: &Parameters,
 ) -> Result<()> {
-    let nodes = owned_nodes_table(graph_id);
-    let labels = owned_labels_table(graph_id);
-    let edges = owned_edges_table(graph_id);
-    let roles_tbl = owned_roles_table(graph_id);
+    let nodes = graph.owned_nodes_table();
+    let labels = graph.owned_labels_table();
+    let edges = graph.owned_edges_table();
+    let roles_tbl = graph.owned_roles_table();
     let has_roles_tbl = conn
         .current_schema()
         .get_btree_table(NamespaceId::ROOT, &roles_tbl)

@@ -12,9 +12,6 @@ use crate::lower::ast_builder::{
     and_all, bin, fn_call, is_null, json_path_literal, lit_int, lit_text, or_all, qual, table_ref,
 };
 use crate::lower::expr::{lower_expr, VarBinding};
-use crate::schema_init::{
-    owned_edges_table, owned_labels_table, owned_nodes_table, owned_roles_table,
-};
 use crate::schema_state::RegisteredSource;
 
 use super::{
@@ -156,10 +153,9 @@ impl<'a> StageBuilder<'a> {
 
     pub(super) fn lower_roles(&mut self, roles: &RolePattern, optional: bool) -> Result<()> {
         let edge_alias = self.fresh_alias("e");
-        let graph_id = self.graph.id.get() as i64;
 
         if self.graph.owned {
-            let edge_table = owned_edges_table(graph_id);
+            let edge_table = self.graph.owned_edges_table();
             let mut edge_conds = Vec::new();
             if !roles.types.is_empty() {
                 let preds = roles
@@ -200,7 +196,7 @@ impl<'a> StageBuilder<'a> {
                 );
             }
 
-            let role_table = owned_roles_table(graph_id);
+            let role_table = self.graph.owned_roles_table();
             for arg in &roles.roles {
                 let role_name = &arg.name.value;
                 let r_alias = self.fresh_alias("r");
@@ -319,14 +315,14 @@ impl<'a> StageBuilder<'a> {
                 return Ok(());
             }
             let alias = self.fresh_alias("n");
-            let graph_id = self.graph.id.get() as i64;
             if self.graph.owned {
-                let nodes_tbl = owned_nodes_table(graph_id);
+                let nodes_tbl = self.graph.owned_nodes_table();
+                let labels_tbl = self.graph.owned_labels_table();
                 let on = bin(qual(&alias, "id"), ast::Operator::Equals, role_node_id);
                 self.push_table(table_ref(&nodes_tbl, Some(&alias)), optional, Some(on));
                 self.scope
                     .vars
-                    .insert(var.clone(), VarBinding::owned_node_table(alias, graph_id));
+                    .insert(var.clone(), VarBinding::owned_node_table(alias, labels_tbl));
             } else {
                 let src = target_source
                     .or_else(|| self.graph.node_sources().next())
@@ -370,21 +366,21 @@ impl<'a> StageBuilder<'a> {
                         alias,
                         id_col,
                         props_col,
-                        graph_id,
+                        labels_table,
                         ..
                     } => BoundNode {
                         alias,
                         id_col,
                         props_col,
                         owned: true,
-                        graph_id,
+                        labels_table,
                     },
                     VarBinding::AdoptedNode { alias, id_col, .. } => BoundNode {
                         alias,
                         id_col,
                         props_col: String::new(),
                         owned: false,
-                        graph_id: self.graph.id.get() as i64,
+                        labels_table: String::new(),
                     },
                     _ => {
                         return Err(Error::cypher(
@@ -412,9 +408,9 @@ impl<'a> StageBuilder<'a> {
         }
 
         let alias = self.fresh_alias("n");
-        let graph_id = self.graph.id.get() as i64;
         if self.graph.owned {
-            let table_name = owned_nodes_table(graph_id);
+            let table_name = self.graph.owned_nodes_table();
+            let lbl_table = self.graph.owned_labels_table();
             let mut join_conds = Vec::new();
             if let Some(tid) = target_id {
                 if optional {
@@ -423,7 +419,6 @@ impl<'a> StageBuilder<'a> {
                     // `l` and `n` NULL without any Cartesian scan.
                     if let Some(first_lbl) = pat.labels.first() {
                         let lbl_alias = self.fresh_alias("l");
-                        let lbl_table = owned_labels_table(graph_id);
                         let lbl_on = and_all(vec![
                             bin(
                                 qual(&lbl_alias, "label"),
@@ -454,7 +449,6 @@ impl<'a> StageBuilder<'a> {
                     );
                     if let Some(first_lbl) = pat.labels.first() {
                         let lbl_alias = self.fresh_alias("l");
-                        let lbl_table = owned_labels_table(graph_id);
                         let lbl_on = and_all(vec![
                             bin(
                                 qual(&lbl_alias, "label"),
@@ -475,7 +469,6 @@ impl<'a> StageBuilder<'a> {
                 // table for indexed label lookup, joining the node row by PK `id`.
                 if let Some(first_lbl) = pat.labels.first() {
                     let lbl_alias = self.fresh_alias("l");
-                    let lbl_table = owned_labels_table(graph_id);
                     let lbl_pred = bin(
                         qual(&lbl_alias, "label"),
                         ast::Operator::Equals,
@@ -500,17 +493,18 @@ impl<'a> StageBuilder<'a> {
                 id_col: "id".to_owned(),
                 props_col: "props".to_owned(),
                 owned: true,
-                graph_id,
+                labels_table: lbl_table.clone(),
             };
             if let Some(var) = &pat.variable {
                 self.scope.vars.insert(
                     var.value.clone(),
-                    VarBinding::owned_node_table(alias.clone(), graph_id),
+                    VarBinding::owned_node_table(alias.clone(), lbl_table.clone()),
                 );
             }
             for extra_lbl in pat.labels.iter().skip(1) {
                 let el_alias = self.fresh_alias("el");
-                let pred = owned_label_exists(graph_id, &alias, "id", &extra_lbl.value, &el_alias);
+                let pred =
+                    owned_label_exists(&lbl_table, &alias, "id", &extra_lbl.value, &el_alias);
                 self.push_filter(pred, optional);
             }
             self.add_property_filters(&bound, &pat.properties, optional)?;
@@ -525,7 +519,7 @@ impl<'a> StageBuilder<'a> {
                 id_col: source.id_col.clone(),
                 props_col: String::new(),
                 owned: false,
-                graph_id,
+                labels_table: String::new(),
             };
             if let Some(var) = &pat.variable {
                 self.scope.vars.insert(
@@ -552,7 +546,7 @@ impl<'a> StageBuilder<'a> {
             for lbl in &pat.labels {
                 let el_alias = self.fresh_alias("el");
                 let pred = owned_label_exists(
-                    bound.graph_id,
+                    &bound.labels_table,
                     &bound.alias,
                     &bound.id_col,
                     &lbl.value,
@@ -612,11 +606,10 @@ impl<'a> StageBuilder<'a> {
             }
         }
         let edge_alias = self.fresh_alias("e");
-        let graph_id = self.graph.id.get() as i64;
 
         let (edge_table, id_col, start_col, end_col, edge_source_name) = if self.graph.owned {
             (
-                owned_edges_table(graph_id),
+                self.graph.owned_edges_table(),
                 "id".to_owned(),
                 "src".to_owned(),
                 "dst".to_owned(),

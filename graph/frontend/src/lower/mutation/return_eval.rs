@@ -20,7 +20,6 @@ use crate::lower::ast_builder::{
 use crate::lower::expr::{contains_aggregate, infer_expr_type, lower_expr, ExprScope, VarBinding};
 use crate::lower::LowerOptions;
 use crate::params::Parameters;
-use crate::schema_init::{owned_edges_table, owned_nodes_table};
 use crate::schema_state::RegisteredGraph;
 
 use super::BoundValue;
@@ -310,7 +309,7 @@ pub(super) fn match_binding_rows(
 pub(super) fn eval_mutation_return(
     conn: &Arc<Connection>,
     graph: &RegisteredGraph,
-    graph_id: i64,
+    _graph_id: i64,
     proj: &ProjectionClause,
     bindings: &[HashMap<String, BoundValue>],
     params: &Parameters,
@@ -378,8 +377,9 @@ pub(super) fn eval_mutation_return(
         }
         return Ok((Vec::new(), Vec::new()));
     }
-    let nodes_tbl = owned_nodes_table(graph_id);
-    let edges_tbl = owned_edges_table(graph_id);
+    let nodes_tbl = graph.owned_nodes_table();
+    let edges_tbl = graph.owned_edges_table();
+    let labels_tbl = graph.owned_labels_table();
 
     // When the RETURN clause contains an aggregate (e.g. `RETURN count(n)` or
     // `RETURN k, collect(n.x)`), project raw per-row inputs from each binding
@@ -516,7 +516,7 @@ pub(super) fn eval_mutation_return(
                     id_col: var_name.clone(),
                     labels_col: format!("_{var_name}__labels"),
                     props_col: format!("_{var_name}__props"),
-                    graph_id,
+                    labels_table: labels_tbl.clone(),
                 },
                 Some(BoundValue::Edge(_)) => VarBinding::OwnedEdge {
                     alias: "_ret".to_owned(),
@@ -643,7 +643,7 @@ pub(super) fn eval_mutation_return(
                 BoundValue::Node(node_id) => {
                     scope.vars.insert(
                         var_name.clone(),
-                        VarBinding::owned_node_table(alias.clone(), graph_id),
+                        VarBinding::owned_node_table(alias.clone(), labels_tbl.clone()),
                     );
                     let tbl = table_ref(&nodes_tbl, Some(&alias));
                     let eq = bin(qual(&alias, "id"), ast::Operator::Equals, lit_int(*node_id));
@@ -897,7 +897,7 @@ pub(super) fn eval_list_expr(
 pub(super) fn eval_scalar_expr(
     conn: &Arc<Connection>,
     graph: &RegisteredGraph,
-    graph_id: i64,
+    _graph_id: i64,
     expr: &Expression,
     binding: &HashMap<String, BoundValue>,
     params: &Parameters,
@@ -913,8 +913,9 @@ pub(super) fn eval_scalar_expr(
     if let Ok(json) = expr_to_json(expr) {
         return Ok(json_to_core_value(&json));
     }
-    let nodes = owned_nodes_table(graph_id);
-    let edges = owned_edges_table(graph_id);
+    let nodes = graph.owned_nodes_table();
+    let edges = graph.owned_edges_table();
+    let labels_tbl = graph.owned_labels_table();
     let mut scope = ExprScope::new(
         LowerOptions {
             use_typed_calls: false,
@@ -932,7 +933,7 @@ pub(super) fn eval_scalar_expr(
             BoundValue::Node(nid) => {
                 scope.vars.insert(
                     var_name.clone(),
-                    VarBinding::owned_node_table(alias.clone(), graph_id),
+                    VarBinding::owned_node_table(alias.clone(), labels_tbl.clone()),
                 );
                 let tbl = table_ref(&nodes, Some(&alias));
                 let eq = bin(qual(&alias, "id"), ast::Operator::Equals, lit_int(*nid));

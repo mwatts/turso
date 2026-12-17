@@ -9,7 +9,6 @@ use turso_graph_ir::{NodeId, RelationshipId, RelationshipTypeId, RoleId};
 use turso_graph_runtime::{BuildLimits, EdgeInput, Graph};
 
 use crate::error::{Error, Result};
-use crate::schema_init::{owned_edges_table, owned_nodes_table};
 use crate::schema_state::RegisteredGraph;
 
 /// Default binary role identifiers used when building CSR snapshots for binary
@@ -18,14 +17,14 @@ pub const DEFAULT_START_ROLE_ID: u32 = 1;
 pub const DEFAULT_END_ROLE_ID: u32 = 2;
 
 /// Builds a rebuildable CSR `Graph` snapshot from either an owned graph's
-/// `__turso_internal_g_{n,e}{id}` tables or an adopted graph's SQLite tables.
+/// `g_<graph>_{nodes,edges}` tables or an adopted graph's SQLite tables.
 pub(crate) fn build_csr_snapshot(
     conn: &Arc<Connection>,
     graph: &RegisteredGraph,
     limits: BuildLimits,
 ) -> Result<(Arc<Graph>, HashMap<String, RelationshipTypeId>)> {
     if graph.owned {
-        build_owned_snapshot(conn, graph.id.get() as i64, limits)
+        build_owned_snapshot(conn, graph, limits)
     } else {
         build_adopted_snapshot(conn, graph, limits)
     }
@@ -33,11 +32,11 @@ pub(crate) fn build_csr_snapshot(
 
 fn build_owned_snapshot(
     conn: &Arc<Connection>,
-    graph_id: i64,
+    graph: &RegisteredGraph,
     limits: BuildLimits,
 ) -> Result<(Arc<Graph>, HashMap<String, RelationshipTypeId>)> {
-    let nodes_tbl = owned_nodes_table(graph_id);
-    let edges_tbl = owned_edges_table(graph_id);
+    let nodes_tbl = graph.owned_nodes_table();
+    let edges_tbl = graph.owned_edges_table();
     let start_role = RoleId::new(DEFAULT_START_ROLE_ID).expect("non-zero start role");
     let end_role = RoleId::new(DEFAULT_END_ROLE_ID).expect("non-zero end role");
 

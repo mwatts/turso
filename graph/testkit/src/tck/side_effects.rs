@@ -15,8 +15,9 @@ pub(super) struct GraphCounters {
 /// `+properties` and `-properties` per openCypher TCK side-effect rules.
 pub(super) fn graph_counters(
     connection: &std::sync::Arc<turso_core::Connection>,
+    nodes_tbl: &str,
     labels_table: &str,
-    graph: turso_graph_ir::GraphId,
+    edges_tbl: &str,
 ) -> Result<GraphCounters, String> {
     let count = |sql: &str| -> Result<i64, String> {
         let rows = connection
@@ -28,12 +29,9 @@ pub(super) fn graph_counters(
             other => Err(format!("count query returned {other:?}")),
         }
     };
-    let gid = graph.get() as i64;
-    let nodes_tbl = turso_graph_frontend::owned_nodes_table(gid);
-    let edges_tbl = turso_graph_frontend::owned_edges_table(gid);
 
     let mut properties = std::collections::BTreeMap::new();
-    for (kind, tbl) in [('n', nodes_tbl.as_str()), ('e', edges_tbl.as_str())] {
+    for (kind, tbl) in [('n', nodes_tbl), ('e', edges_tbl)] {
         let rows = connection
             .prepare_internal(format!("SELECT id, json(props) FROM \"{tbl}\""))
             .and_then(|mut stmt| stmt.run_collect_rows())
@@ -77,13 +75,14 @@ pub(super) fn graph_counters(
 
 pub(super) fn compare_side_effects(
     connection: &std::sync::Arc<turso_core::Connection>,
+    nodes_table: &str,
     labels_table: &str,
-    graph: turso_graph_ir::GraphId,
+    edges_table: &str,
     before: Result<&GraphCounters, &String>,
     step: &Step,
 ) -> Result<(), String> {
     let before = before.map_err(|error| format!("side-effect baseline failed: {error}"))?;
-    let after = graph_counters(connection, labels_table, graph)
+    let after = graph_counters(connection, nodes_table, labels_table, edges_table)
         .map_err(|error| format!("side-effect measurement failed: {error}"))?;
     let mut observed = std::collections::BTreeMap::new();
     let diff = |added: &str, removed: &str, delta: i64| {

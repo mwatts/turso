@@ -5,8 +5,7 @@ use std::time::Instant;
 
 use turso_core::{DatabaseOpts, MemoryIO, Numeric, OpenFlags, Value};
 use turso_graph_frontend::{
-    open_database_with_io, owned_edges_table, owned_labels_table, owned_nodes_table,
-    GraphConnection, DEFAULT_END_ROLE_ID, DEFAULT_START_ROLE_ID,
+    open_database_with_io, GraphConnection, DEFAULT_END_ROLE_ID, DEFAULT_START_ROLE_ID,
 };
 use turso_graph_runtime::BuildLimits;
 
@@ -20,11 +19,9 @@ fn bounded_recursive_cte_matches_csr_graph_expand_across_hop_depths() {
         .expect("open db");
     let conn = GraphConnection::connect(&db).expect("connect");
     let g = conn.create_owned_graph("bench", false).expect("create");
-    let gid = g.id.get() as i64;
-
-    let nodes_tbl = owned_nodes_table(gid);
-    let labels_tbl = owned_labels_table(gid);
-    let edges_tbl = owned_edges_table(gid);
+    let nodes_tbl = g.owned_nodes_table();
+    let labels_tbl = g.owned_labels_table();
+    let edges_tbl = g.owned_edges_table();
     let raw = conn.inner();
 
     let node_count = 120i64;

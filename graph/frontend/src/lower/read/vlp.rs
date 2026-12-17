@@ -11,7 +11,6 @@ use crate::lower::ast_builder::{
     or_all, qual, result_col, table_call, table_ref,
 };
 use crate::lower::expr::VarBinding;
-use crate::schema_init::{owned_edges_table, owned_nodes_table};
 use crate::snapshot::{DEFAULT_END_ROLE_ID, DEFAULT_START_ROLE_ID};
 use crate::vtab::GRAPH_EXPAND_VTAB_NAME;
 
@@ -44,10 +43,9 @@ impl<'a> StageBuilder<'a> {
         }
         let min_hops = range.min.unwrap_or(1);
         let max_hops = range.max.unwrap_or(16);
-        let graph_id = self.graph.id.get() as i64;
         let (edge_table, id_col, start_col, end_col) = if self.graph.owned {
             (
-                owned_edges_table(graph_id),
+                self.graph.owned_edges_table(),
                 "id".to_owned(),
                 "src".to_owned(),
                 "dst".to_owned(),
@@ -101,7 +99,7 @@ impl<'a> StageBuilder<'a> {
         let base_sel = if min_hops == 0 {
             // Seed with 0-hop self rows from the node table.
             let (node_tbl, node_id_col) = if self.graph.owned {
-                (owned_nodes_table(graph_id), "id".to_owned())
+                (self.graph.owned_nodes_table(), "id".to_owned())
             } else {
                 let src = self.graph.node_sources().next().ok_or_else(|| {
                     Error::catalog("variable-length 0-hop pattern requires a node source")

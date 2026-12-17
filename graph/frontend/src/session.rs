@@ -169,8 +169,8 @@ impl GraphConnection {
         Ok(self.schema_state()?.graphs.clone())
     }
 
-    /// Creates a new owned graph backed by minimal `__turso_internal_g_{n,l,e}{id}`
-    /// storage tables.
+    /// Creates a new owned graph backed by user domain tables
+    /// (`g_<graph>_{nodes,labels,edges}` and optional `g_<graph>_roles`).
     pub fn create_owned_graph(
         &self,
         name: &str,

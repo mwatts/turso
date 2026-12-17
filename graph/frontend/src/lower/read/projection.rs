@@ -165,13 +165,13 @@ impl<'a> StageBuilder<'a> {
                 ExportedKind::OwnedNode {
                     labels_col,
                     props_col,
-                    graph_id,
+                    labels_table,
                 } => VarBinding::OwnedNode {
                     alias: sub_alias.clone(),
                     id_col: var_name.clone(),
                     labels_col,
                     props_col,
-                    graph_id,
+                    labels_table,
                 },
                 ExportedKind::OwnedEdge {
                     type_col,
@@ -301,13 +301,13 @@ impl<'a> StageBuilder<'a> {
                 ExportedKind::OwnedNode {
                     labels_col,
                     props_col,
-                    graph_id,
+                    labels_table,
                 } => VarBinding::OwnedNode {
                     alias: next_alias.clone(),
                     id_col: var_name.clone(),
                     labels_col,
                     props_col,
-                    graph_id,
+                    labels_table,
                 },
                 ExportedKind::OwnedEdge {
                     type_col,
@@ -362,7 +362,7 @@ impl<'a> StageBuilder<'a> {
                 id_col,
                 labels_col,
                 props_col,
-                graph_id,
+                labels_table,
             }) => {
                 let id_e = qual(&alias, &id_col);
                 let lbl_e = qual(&alias, &labels_col);
@@ -384,7 +384,7 @@ impl<'a> StageBuilder<'a> {
                     ExportedKind::OwnedNode {
                         labels_col: out_lbl,
                         props_col: out_prp,
-                        graph_id,
+                        labels_table,
                     },
                 ));
             }

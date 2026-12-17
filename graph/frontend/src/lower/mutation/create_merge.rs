@@ -15,9 +15,6 @@ use crate::catalog::next_id;
 use crate::error::{Error, Result};
 use crate::lower::LowerOptions;
 use crate::params::Parameters;
-use crate::schema_init::{
-    owned_edges_table, owned_labels_table, owned_nodes_table, owned_roles_table, INTERNAL_PREFIX,
-};
 use crate::schema_state::RegisteredGraph;
 
 use super::return_eval::{
@@ -95,7 +92,7 @@ fn create_role_relation(
     binding: &mut HashMap<String, BoundValue>,
     params: &Parameters,
 ) -> Result<()> {
-    ensure_owned_roles_table(conn, graph_id)?;
+    ensure_owned_roles_table(conn, graph)?;
     let rel_type = roles
         .types
         .first()
@@ -111,8 +108,8 @@ fn create_role_relation(
     let dst = resolved_roles.get(1).map(|(_, id)| *id).unwrap_or(src);
 
     let edge_id = next_id(conn)?;
-    let edges_tbl = owned_edges_table(graph_id);
-    let roles_tbl = owned_roles_table(graph_id);
+    let edges_tbl = graph.owned_edges_table();
+    let roles_tbl = graph.owned_roles_table();
     let props_json = properties_to_json(conn, graph, graph_id, &roles.properties, binding, params)?;
 
     let mut ins = conn.prepare_internal(format!(
@@ -232,8 +229,8 @@ fn insert_owned_node(
     params: &Parameters,
 ) -> Result<i64> {
     let id = next_id(conn)?;
-    let nodes = owned_nodes_table(graph_id);
-    let labels_tbl = owned_labels_table(graph_id);
+    let nodes = graph.owned_nodes_table();
+    let labels_tbl = graph.owned_labels_table();
 
     let mut label_names = Vec::with_capacity(pat.labels.len());
     for l in &pat.labels {
@@ -292,7 +289,7 @@ fn insert_owned_edge(
         .map(|t| t.value.clone())
         .ok_or_else(|| Error::catalog("CREATE relationship requires a relationship type"))?;
     let id = next_id(conn)?;
-    let edges = owned_edges_table(graph_id);
+    let edges = graph.owned_edges_table();
     let props_json = properties_to_json(conn, graph, graph_id, &rel.properties, binding, params)?;
 
     let mut ins = conn.prepare_internal(format!(
@@ -313,8 +310,12 @@ fn insert_owned_edge(
     Ok(id)
 }
 
-pub(super) fn ensure_owned_roles_table(conn: &Arc<Connection>, graph_id: i64) -> Result<()> {
-    let roles_tbl = owned_roles_table(graph_id);
+pub(super) fn ensure_owned_roles_table(
+    conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
+) -> Result<()> {
+    let prefix = graph.owned_table_prefix();
+    let roles_tbl = graph.owned_roles_table();
     if conn
         .current_schema()
         .get_btree_table(NamespaceId::ROOT, &roles_tbl)
@@ -332,7 +333,7 @@ pub(super) fn ensure_owned_roles_table(conn: &Arc<Connection>, graph_id: i64) ->
     );
     let mut s1 = conn.prepare_engine_schema_statement(&ddl)?;
     s1.run_ignore_rows()?;
-    let idx = format!("CREATE INDEX {INTERNAL_PREFIX}ri{graph_id} ON {roles_tbl} (role, nid, eid)");
+    let idx = format!("CREATE INDEX {prefix}_roles_in ON {roles_tbl} (role, nid, eid)");
     let mut s2 = conn.prepare_engine_schema_statement(&idx)?;
     s2.run_ignore_rows()?;
     Ok(())

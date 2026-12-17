@@ -19,7 +19,6 @@ use crate::lower::ast_builder::{
 };
 use crate::lower::expr::{lower_expr, lower_function, VarBinding};
 use crate::lower::{ProcedureSpec, ProcedureValue};
-use crate::schema_init::{owned_edges_table, owned_labels_table, owned_nodes_table};
 use crate::schema_state::SourceKind;
 
 use super::{ExportedKind, LoweredBranch, StageBuilder};
@@ -240,7 +239,6 @@ impl<'a> StageBuilder<'a> {
 
     fn resolve_builtin_procedure(&mut self, clause: &CallClause) -> Result<ResolvedProcedure> {
         let lc = clause.name.value.to_ascii_lowercase();
-        let graph_id = self.graph.id.get() as i64;
         match lc.as_str() {
             "db.labels" | "test.labels" => {
                 if !clause.arguments.is_empty() {
@@ -250,7 +248,7 @@ impl<'a> StageBuilder<'a> {
                     ));
                 }
                 let select = if self.graph.owned {
-                    let lbl_tbl = owned_labels_table(graph_id);
+                    let lbl_tbl = self.graph.owned_labels_table();
                     select_from_one(
                         None,
                         one_select(
@@ -289,7 +287,7 @@ impl<'a> StageBuilder<'a> {
                     ));
                 }
                 let select = if self.graph.owned {
-                    let edge_tbl = owned_edges_table(graph_id);
+                    let edge_tbl = self.graph.owned_edges_table();
                     select_from_one(
                         None,
                         one_select(
@@ -328,8 +326,8 @@ impl<'a> StageBuilder<'a> {
                     ));
                 }
                 let select = if self.graph.owned {
-                    let n_tbl = owned_nodes_table(graph_id);
-                    let e_tbl = owned_edges_table(graph_id);
+                    let n_tbl = self.graph.owned_nodes_table();
+                    let e_tbl = self.graph.owned_edges_table();
                     let n_sel = one_select(
                         false,
                         vec![result_col(qual("_n", "props"), Some("props"))],
@@ -395,8 +393,8 @@ impl<'a> StageBuilder<'a> {
             }
             "db.schema" | "db.schema.visualization" => {
                 let select = if self.graph.owned {
-                    let lbl_tbl = owned_labels_table(graph_id);
-                    let edge_tbl = owned_edges_table(graph_id);
+                    let lbl_tbl = self.graph.owned_labels_table();
+                    let edge_tbl = self.graph.owned_edges_table();
                     let lbl_sub = crate::lower::ast_builder::subquery(select_from_one(
                         None,
                         one_select(
@@ -562,11 +560,17 @@ impl<'a> StageBuilder<'a> {
         };
 
         let query_expr = lower_expr(&clause.arguments[1].value, &mut self.scope)?;
-        let graph_id = self.graph.id.get() as i64;
-        let nodes_tbl = owned_nodes_table(graph_id);
+        let nodes_tbl = self.graph.owned_nodes_table();
+        let labels_tbl = self.graph.owned_labels_table();
         let mut conds = Vec::new();
         if let Some(lbl) = &spec.label {
-            conds.push(super::owned_label_exists(graph_id, "_fn", "id", lbl, "_fl"));
+            conds.push(super::owned_label_exists(
+                &labels_tbl,
+                "_fn",
+                "id",
+                lbl,
+                "_fl",
+            ));
         }
         let mut prop_matches = Vec::new();
         for prop in &spec.columns {
@@ -779,7 +783,7 @@ impl<'a> StageBuilder<'a> {
         });
         self.push_table(proc_tbl, false, None);
 
-        let graph_id = self.graph.id.get() as i64;
+        let labels_table = self.graph.owned_labels_table();
         let mut bound_exports: Vec<(String, ExportedKind)> = Vec::with_capacity(selected.len());
         let mut col_types = Vec::with_capacity(selected.len());
         for (src_col, exposed_name, kind) in &selected {
@@ -794,7 +798,7 @@ impl<'a> StageBuilder<'a> {
                             id_col: src_col.clone(),
                             labels_col: labels_col.clone(),
                             props_col: props_col.clone(),
-                            graph_id,
+                            labels_table: labels_table.clone(),
                         },
                     );
                     bound_exports.push((
@@ -802,7 +806,7 @@ impl<'a> StageBuilder<'a> {
                         ExportedKind::OwnedNode {
                             labels_col,
                             props_col,
-                            graph_id,
+                            labels_table: labels_table.clone(),
                         },
                     ));
                     col_types.push(turso_graph_ir::ValueType::Node);

@@ -2,7 +2,7 @@
 //! `__turso_internal_g_ext` (`kind = 'constraint'` and `kind = 'semantic'`).
 //!
 //! Property uniqueness compiles directly into SQL `CREATE UNIQUE INDEX`
-//! (partial expression indexes on owned `__turso_internal_g_n{id}`, or native
+//! (partial expression indexes on owned `g_<graph>_nodes`, or native
 //! column unique indexes on adopted node tables), while required/value checks
 //! and role-cardinality bounds run atomically inside `with_write_tx`.
 
@@ -16,10 +16,7 @@ use turso_core::{Connection, Numeric, Value};
 
 use crate::catalog::{upsert_extension, with_write_tx};
 use crate::error::{Error, Result, STATUS_CONSTRAINT_VIOLATION};
-use crate::schema_init::{
-    owned_edges_table, owned_labels_table, owned_nodes_table, owned_roles_table, EXT_TABLE,
-    INTERNAL_PREFIX,
-};
+use crate::schema_init::EXT_TABLE;
 use crate::schema_state::{RegisteredGraph, SourceKind};
 
 pub(crate) const EXT_KIND_CONSTRAINT: &str = "constraint";
@@ -123,7 +120,6 @@ pub(crate) fn add_constraint(
     if safe_name.is_empty() {
         return Err(Error::catalog("constraint name must not be empty"));
     }
-    let graph_id = graph.id.get() as i64;
     let mut sql_index_name = None;
 
     with_write_tx(conn, || {
@@ -136,13 +132,8 @@ pub(crate) fn add_constraint(
                         "unique constraint requires at least one property",
                     ));
                 }
-                let (idx_name, ddl) = build_unique_index_sql(
-                    graph,
-                    graph_id,
-                    &safe_name,
-                    label.as_deref(),
-                    properties,
-                )?;
+                let (idx_name, ddl) =
+                    build_unique_index_sql(graph, &safe_name, label.as_deref(), properties)?;
                 let mut stmt = conn.prepare_engine_schema_statement(&ddl)?;
                 stmt.run_ignore_rows()?;
                 sql_index_name = Some(idx_name);
@@ -285,7 +276,6 @@ fn check_single_constraint(
     graph: &RegisteredGraph,
     constraint: &GraphConstraint,
 ) -> Result<()> {
-    let graph_id = graph.id.get() as i64;
     match constraint {
         GraphConstraint::NodePropertyUnique { .. } => Ok(()),
         GraphConstraint::NodePropertyRequired {
@@ -294,8 +284,8 @@ fn check_single_constraint(
             property,
         } => {
             if graph.owned {
-                let nodes = owned_nodes_table(graph_id);
-                let labels = owned_labels_table(graph_id);
+                let nodes = graph.owned_nodes_table();
+                let labels = graph.owned_labels_table();
                 let path = json_path(property);
                 let mut stmt = conn.prepare_internal(format!(
                     "SELECT n.id FROM {nodes} AS n \
@@ -344,8 +334,8 @@ fn check_single_constraint(
             sql_predicate,
         } => {
             if graph.owned {
-                let nodes = owned_nodes_table(graph_id);
-                let labels = owned_labels_table(graph_id);
+                let nodes = graph.owned_nodes_table();
+                let labels = graph.owned_labels_table();
                 let path = json_path(property);
                 let mut stmt = conn.prepare_internal(format!(
                     "SELECT id FROM (\
@@ -401,8 +391,8 @@ fn check_single_constraint(
             if !graph.owned {
                 return Ok(());
             }
-            let edges = owned_edges_table(graph_id);
-            let roles = owned_roles_table(graph_id);
+            let edges = graph.owned_edges_table();
+            let roles = graph.owned_roles_table();
             let has_roles_tbl = conn
                 .current_schema()
                 .get_btree_table(NamespaceId::ROOT, &roles)
@@ -449,14 +439,14 @@ fn check_single_constraint(
 
 fn build_unique_index_sql(
     graph: &RegisteredGraph,
-    graph_id: i64,
     safe_name: &str,
     label: Option<&str>,
     properties: &[String],
 ) -> Result<(String, String)> {
+    let prefix = graph.owned_table_prefix();
     if graph.owned {
-        let nodes = owned_nodes_table(graph_id);
-        let idx_name = format!("{INTERNAL_PREFIX}uc{graph_id}_{safe_name}");
+        let nodes = graph.owned_nodes_table();
+        let idx_name = format!("{prefix}_uc_{safe_name}");
         let exprs = properties
             .iter()
             .map(|p| {
@@ -492,7 +482,7 @@ fn build_unique_index_sql(
                 Error::catalog(format!("graph `{}` has no node sources", graph.name))
             })?,
         };
-        let idx_name = format!("idx_g{graph_id}_uc_{safe_name}");
+        let idx_name = format!("{prefix}_uc_{safe_name}");
         let cols = properties
             .iter()
             .map(|p| quote_ident(p))

@@ -105,6 +105,34 @@ impl RegisteredGraph {
             .iter()
             .find(|source| source.kind == kind && source.name.eq_ignore_ascii_case(name))
     }
+
+    /// Returns the user-table prefix for this owned graph (e.g. `g_social`),
+    /// derived from its persisted node source table name so collision-suffixed
+    /// prefixes (`g_<name>_<id>`) stay stable across reloads.
+    pub fn owned_table_prefix(&self) -> String {
+        if let Some(src) = self.node_sources().next() {
+            if let Some(prefix) = src.table_name.strip_suffix("_nodes") {
+                return prefix.to_owned();
+            }
+        }
+        crate::schema_init::owned_graph_prefix(&self.name)
+    }
+
+    pub fn owned_nodes_table(&self) -> String {
+        crate::schema_init::owned_nodes_table_for_prefix(&self.owned_table_prefix())
+    }
+
+    pub fn owned_labels_table(&self) -> String {
+        crate::schema_init::owned_labels_table_for_prefix(&self.owned_table_prefix())
+    }
+
+    pub fn owned_edges_table(&self) -> String {
+        crate::schema_init::owned_edges_table_for_prefix(&self.owned_table_prefix())
+    }
+
+    pub fn owned_roles_table(&self) -> String {
+        crate::schema_init::owned_roles_table_for_prefix(&self.owned_table_prefix())
+    }
 }
 
 /// Opaque dialect schema state kept on `Schema.dialect_schema`.

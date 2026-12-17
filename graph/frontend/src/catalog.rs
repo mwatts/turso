@@ -15,8 +15,8 @@ use turso_graph_ir::{GraphId, RoleCardinality, RoleId, SourceTableId};
 
 use crate::error::{Error, Result};
 use crate::schema_init::{
-    owned_edges_table, owned_graph_storage_statements, owned_nodes_table, EXT_TABLE, GRAPHS_TABLE,
-    ROLES_TABLE, SEQ_NAME, SOURCES_TABLE,
+    owned_edges_table_for_prefix, owned_graph_storage_statements, owned_nodes_table_for_prefix,
+    unique_owned_graph_prefix, EXT_TABLE, GRAPHS_TABLE, ROLES_TABLE, SEQ_NAME, SOURCES_TABLE,
 };
 use crate::schema_state::{
     cardinality_str, parse_cardinality, ExtensionRecord, RegisteredGraph, RegisteredRole,
@@ -113,9 +113,9 @@ impl Catalog for GraphCatalog {
     }
 }
 
-/// Creates a new owned graph with minimal native storage tables
-/// (`__turso_internal_g_{n,l,e}{id}`, plus optional `r{id}` for `Many` roles)
-/// and records it in `__turso_internal_g_{graphs,sources,roles}`.
+/// Creates a new owned graph backed by user domain tables
+/// (`g_<graph>_{nodes,labels,edges}`, plus optional `g_<graph>_roles` for
+/// `Many` roles) and records it in `__turso_internal_g_{graphs,sources,roles}`.
 pub(crate) fn create_owned_graph(
     conn: &Arc<Connection>,
     name: &str,
@@ -126,12 +126,15 @@ pub(crate) fn create_owned_graph(
     }
     let graph = with_write_tx(conn, || {
         let graph_id = next_id(conn)?;
-        for sql in owned_graph_storage_statements(graph_id, include_many_roles) {
+        let prefix = conn.with_schema(MAIN_DB_ID, |schema| {
+            unique_owned_graph_prefix(schema, name, graph_id)
+        });
+        for sql in owned_graph_storage_statements(&prefix, include_many_roles) {
             let mut stmt = conn.prepare_engine_schema_statement(&sql)?;
             stmt.run_ignore_rows()?;
         }
-        let nodes_table = owned_nodes_table(graph_id);
-        let edges_table = owned_edges_table(graph_id);
+        let nodes_table = owned_nodes_table_for_prefix(&prefix);
+        let edges_table = owned_edges_table_for_prefix(&prefix);
         let registration = GraphRegistration {
             name: name.to_owned(),
             node_sources: vec![NodeSourceRegistration {
@@ -209,12 +212,24 @@ pub(crate) fn drop_graph(conn: &Arc<Connection>, name: &str) -> Result<bool> {
             stmt.run_ignore_rows()?;
         }
         if owned {
-            for table in [
-                crate::schema_init::owned_roles_table(graph_id),
-                crate::schema_init::owned_edges_table(graph_id),
-                crate::schema_init::owned_labels_table(graph_id),
-                crate::schema_init::owned_nodes_table(graph_id),
-            ] {
+            let mut drop_tables = vec![
+                graph.owned_roles_table(),
+                graph.owned_edges_table(),
+                graph.owned_labels_table(),
+                graph.owned_nodes_table(),
+            ];
+            for ext in &graph.extensions {
+                if ext.kind == "fts" {
+                    if let Ok(reg) =
+                        serde_json::from_slice::<crate::fts::RegisteredFtsIndex>(&ext.body)
+                    {
+                        if reg.managed_companion {
+                            drop_tables.push(reg.physical_table);
+                        }
+                    }
+                }
+            }
+            for table in drop_tables {
                 let exists = conn.with_schema(MAIN_DB_ID, |schema| {
                     schema.get_btree_table(NamespaceId::ROOT, &table).is_some()
                 });

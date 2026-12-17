@@ -31,15 +31,15 @@ use collection::{
 /// How a bound Cypher variable is represented in the active SQL `FROM` scope.
 #[derive(Debug, Clone)]
 pub(crate) enum VarBinding {
-    /// Owned node row in `__turso_internal_g_n{id}` (or carried through a `WITH` CTE).
+    /// Owned node row in `g_<graph>_nodes` (or carried through a `WITH` CTE).
     OwnedNode {
         alias: String,
         id_col: String,
         labels_col: String,
         props_col: String,
-        graph_id: i64,
+        labels_table: String,
     },
-    /// Owned edge row in `__turso_internal_g_e{id}` (or carried through a `WITH` CTE).
+    /// Owned edge row in `g_<graph>_edges` (or carried through a `WITH` CTE).
     OwnedEdge {
         alias: String,
         id_col: String,
@@ -75,13 +75,13 @@ pub(crate) enum VarBinding {
 }
 
 impl VarBinding {
-    pub(crate) fn owned_node_table(alias: String, graph_id: i64) -> Self {
+    pub(crate) fn owned_node_table(alias: String, labels_table: String) -> Self {
         Self::OwnedNode {
             alias,
             id_col: "id".to_owned(),
             labels_col: "labels".to_owned(),
             props_col: "props".to_owned(),
-            graph_id,
+            labels_table,
         }
     }
 

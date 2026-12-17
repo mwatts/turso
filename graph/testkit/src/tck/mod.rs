@@ -479,9 +479,12 @@ fn execute_case(
             );
         }
     }
-    let graph_id = fixture.session.graph_id();
-    let labels_table = turso_graph_frontend::owned_labels_table(graph_id.get() as i64);
-    let counters_before = graph_counters(&fixture.connection, &labels_table, graph_id);
+    let counters_before = graph_counters(
+        &fixture.connection,
+        &fixture.nodes_table,
+        &fixture.labels_table,
+        &fixture.edges_table,
+    );
     match execute_tck_statement(&fixture.session, query, &parameters) {
         Err(error) if expectation == Expectation::Error => {
             (Outcome::Passed, None, Some(error), "execution")
@@ -502,8 +505,9 @@ fn execute_case(
             {
                 if let Err(message) = compare_side_effects(
                     &fixture.connection,
-                    &labels_table,
-                    graph_id,
+                    &fixture.nodes_table,
+                    &fixture.labels_table,
+                    &fixture.edges_table,
                     counters_before.as_ref(),
                     step,
                 ) {
@@ -535,8 +539,8 @@ fn execute_case(
                 rows,
                 types.as_deref(),
                 &fixture.connection,
-                &labels_table,
-                fixture.session.graph_id(),
+                &fixture.nodes_table,
+                &fixture.edges_table,
             );
             let Some((expected_rows, ordered)) = expected_rows(case) else {
                 return (

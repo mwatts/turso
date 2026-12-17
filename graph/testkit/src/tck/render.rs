@@ -464,10 +464,9 @@ pub(super) fn stringify_rows_with_entities(
     rows: Vec<Vec<Value>>,
     types: Option<&[turso_graph_ir::ValueType]>,
     connection: &std::sync::Arc<turso_core::Connection>,
-    labels_table: &str,
-    graph: turso_graph_ir::GraphId,
+    nodes_table: &str,
+    edges_table: &str,
 ) -> Vec<Vec<String>> {
-    let edges_table = turso_graph_frontend::owned_edges_table(graph.get() as i64);
     rows.into_iter()
         .map(|row| {
             row.into_iter()
@@ -478,58 +477,42 @@ pub(super) fn stringify_rows_with_entities(
                         (
                             Some(turso_graph_ir::ValueType::Node),
                             Value::Numeric(Numeric::Integer(identity)),
-                        ) => render_node(connection, labels_table, *identity, graph)
+                        ) => render_node(connection, nodes_table, *identity)
                             .unwrap_or_else(|| identity.to_string()),
                         (
                             Some(turso_graph_ir::ValueType::Relationship),
                             Value::Numeric(Numeric::Integer(identity)),
-                        ) => render_relationship(connection, &edges_table, *identity, graph)
+                        ) => render_relationship(connection, edges_table, *identity)
                             .unwrap_or_else(|| identity.to_string()),
-                        (Some(turso_graph_ir::ValueType::Path), Value::Text(json)) => render_path(
-                            connection,
-                            labels_table,
-                            &edges_table,
-                            graph,
-                            json.as_str(),
-                        )
-                        .unwrap_or_else(|| json.to_string()),
+                        (Some(turso_graph_ir::ValueType::Path), Value::Text(json)) => {
+                            render_path(connection, nodes_table, edges_table, json.as_str())
+                                .unwrap_or_else(|| json.to_string())
+                        }
                         (_, Value::Text(json))
                             if json.as_str().starts_with('[')
                                 && json.as_str().contains("\"nodes\"")
                                 && json.as_str().contains("\"relationships\"") =>
                         {
-                            render_path_list(
-                                connection,
-                                labels_table,
-                                &edges_table,
-                                graph,
-                                json.as_str(),
-                            )
-                            .unwrap_or_else(|| {
-                                stringify_value(
-                                    value,
-                                    column_type == Some(&turso_graph_ir::ValueType::Boolean),
-                                )
-                            })
+                            render_path_list(connection, nodes_table, edges_table, json.as_str())
+                                .unwrap_or_else(|| {
+                                    stringify_value(
+                                        value,
+                                        column_type == Some(&turso_graph_ir::ValueType::Boolean),
+                                    )
+                                })
                         }
                         (_, Value::Text(json))
                             if json.as_str().starts_with('{')
                                 && json.as_str().contains("\"nodes\"")
                                 && json.as_str().contains("\"relationships\"") =>
                         {
-                            render_path(
-                                connection,
-                                labels_table,
-                                &edges_table,
-                                graph,
-                                json.as_str(),
-                            )
-                            .unwrap_or_else(|| {
-                                stringify_value(
-                                    value,
-                                    column_type == Some(&turso_graph_ir::ValueType::Boolean),
-                                )
-                            })
+                            render_path(connection, nodes_table, edges_table, json.as_str())
+                                .unwrap_or_else(|| {
+                                    stringify_value(
+                                        value,
+                                        column_type == Some(&turso_graph_ir::ValueType::Boolean),
+                                    )
+                                })
                         }
                         _ => stringify_value(
                             value,
@@ -649,11 +632,9 @@ fn render_entity(labels: Vec<String>, properties: Vec<(String, String)>, node: b
 
 fn render_node(
     connection: &std::sync::Arc<turso_core::Connection>,
-    _labels_table: &str,
+    nodes_tbl: &str,
     identity: i64,
-    graph: turso_graph_ir::GraphId,
 ) -> Option<String> {
-    let nodes_tbl = turso_graph_frontend::owned_nodes_table(graph.get() as i64);
     let rows = scalar_rows(
         connection,
         &format!("SELECT json(labels), json(props) FROM \"{nodes_tbl}\" WHERE id = {identity}"),
@@ -676,7 +657,6 @@ fn render_relationship(
     connection: &std::sync::Arc<turso_core::Connection>,
     edges_table: &str,
     identity: i64,
-    _graph: turso_graph_ir::GraphId,
 ) -> Option<String> {
     let rows = scalar_rows(
         connection,
@@ -699,9 +679,8 @@ fn render_relationship(
 /// relationship endpoints.
 fn render_path(
     connection: &std::sync::Arc<turso_core::Connection>,
-    labels_table: &str,
+    nodes_table: &str,
     edges_table: &str,
-    graph: turso_graph_ir::GraphId,
     json: &str,
 ) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -716,12 +695,7 @@ fn render_path(
     let nodes = identities("nodes")?;
     let relationships = identities("relationships")?;
     let mut rendered = String::from("<");
-    rendered.push_str(&render_node(
-        connection,
-        labels_table,
-        *nodes.first()?,
-        graph,
-    )?);
+    rendered.push_str(&render_node(connection, nodes_table, *nodes.first()?)?);
     for (index, relationship) in relationships.iter().enumerate() {
         let source = scalar_rows(
             connection,
@@ -734,7 +708,7 @@ fn render_path(
             _ => None,
         })?;
         let outgoing = source == nodes[index];
-        let arrow = render_relationship(connection, edges_table, *relationship, graph)?;
+        let arrow = render_relationship(connection, edges_table, *relationship)?;
         if outgoing {
             rendered.push_str(&format!("-{arrow}->"));
         } else {
@@ -742,9 +716,8 @@ fn render_path(
         }
         rendered.push_str(&render_node(
             connection,
-            labels_table,
+            nodes_table,
             *nodes.get(index + 1)?,
-            graph,
         )?);
     }
     rendered.push('>');
@@ -753,9 +726,8 @@ fn render_path(
 
 fn render_path_list(
     connection: &std::sync::Arc<turso_core::Connection>,
-    labels_table: &str,
+    nodes_table: &str,
     edges_table: &str,
-    graph: turso_graph_ir::GraphId,
     raw_json: &str,
 ) -> Option<String> {
     let items: Vec<serde_json::Value> = serde_json::from_str(raw_json).ok()?;
@@ -767,9 +739,8 @@ fn render_path_list(
         }
         rendered.push(render_path(
             connection,
-            labels_table,
+            nodes_table,
             edges_table,
-            graph,
             &item.to_string(),
         )?);
     }

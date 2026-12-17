@@ -12,7 +12,6 @@ use crate::lower::ast_builder::{
     and_all, bin, exists, fn_call, lit_bool, lit_int, lit_null, lit_text, one_select, qual,
     result_col, select_from_one, table_call, table_ref, unary,
 };
-use crate::schema_init::owned_labels_table;
 
 use super::{
     is_container_expr, is_definitely_numeric, is_json_array_expr, lower_expr, lower_json_operand,
@@ -275,10 +274,9 @@ pub(super) fn lower_has_labels(
             Some(VarBinding::OwnedNode {
                 alias,
                 id_col,
-                graph_id,
+                labels_table,
                 ..
             }) => {
-                let lbl_table = owned_labels_table(graph_id);
                 let mut checks = Vec::with_capacity(labels.len());
                 for lbl in labels {
                     let hl_alias = scope.fresh_alias("hl");
@@ -288,7 +286,7 @@ pub(super) fn lower_has_labels(
                             false,
                             vec![result_col(lit_int(1), None)],
                             Some(ast::FromClause {
-                                select: table_ref(&lbl_table, Some(&hl_alias)),
+                                select: table_ref(&labels_table, Some(&hl_alias)),
                                 joins: Vec::new(),
                             }),
                             Some(bin(

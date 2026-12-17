@@ -10,7 +10,7 @@ use turso_core::{Connection, Numeric, Value};
 
 use crate::catalog::{upsert_extension, with_write_tx};
 use crate::error::{Error, Result};
-use crate::schema_init::{owned_labels_table, owned_nodes_table, EXT_TABLE, INTERNAL_PREFIX};
+use crate::schema_init::EXT_TABLE;
 use crate::schema_state::{RegisteredGraph, SourceKind};
 
 pub(crate) const EXT_KIND_FTS: &str = "fts";
@@ -41,7 +41,7 @@ pub struct RegisteredFtsIndex {
     /// Physical SQLite index name.
     pub sql_index_name: String,
     /// Physical table holding the indexed columns (either the adopted table or
-    /// an owned companion projection table `__turso_internal_g_f{gid}_{name}`).
+    /// an owned companion projection table `g_<graph>_fts_<name>`).
     pub physical_table: String,
     /// Primary key / identity column on `physical_table`.
     pub id_col: String,
@@ -70,7 +70,7 @@ pub(crate) fn create_fts_index(
         return Err(Error::catalog("FTS index name must not be empty"));
     }
 
-    let graph_id = graph.id.get() as i64;
+    let prefix = graph.owned_table_prefix();
     let (physical_table, id_col, sql_index_name, managed_companion) = if graph.owned {
         if spec.columns.is_empty() {
             spec.columns = vec!["props".to_owned()];
@@ -78,8 +78,8 @@ pub(crate) fn create_fts_index(
         if spec.json_fields.is_empty() && spec.columns.iter().any(|c| c == "props") {
             spec.json_fields = vec!["props".to_owned()];
         }
-        let companion = format!("{INTERNAL_PREFIX}f{graph_id}_{safe_name}");
-        let idx_name = format!("{INTERNAL_PREFIX}fi{graph_id}_{safe_name}");
+        let companion = format!("{prefix}_fts_{safe_name}");
+        let idx_name = format!("{prefix}_fts_{safe_name}_idx");
         (companion, "id".to_owned(), idx_name, true)
     } else {
         let source = match &spec.label {
@@ -98,7 +98,7 @@ pub(crate) fn create_fts_index(
                 "FTS index on an adopted graph requires at least one column",
             ));
         }
-        let idx_name = format!("idx_g{graph_id}_fts_{safe_name}");
+        let idx_name = format!("{prefix}_fts_{safe_name}_idx");
         (
             source.table_name.clone(),
             source.id_col.clone(),
@@ -125,7 +125,7 @@ pub(crate) fn create_fts_index(
             );
             let mut s = conn.prepare_engine_schema_statement(&create_tbl)?;
             s.run_ignore_rows()?;
-            populate_owned_companion(conn, graph_id, &registered)?;
+            populate_owned_companion(conn, graph, &registered)?;
         }
 
         let create_idx = build_create_fts_index_sql(&registered);
@@ -252,10 +252,9 @@ pub(crate) fn sync_owned_fts_indexes(
     if indexes.is_empty() {
         return Ok(());
     }
-    let graph_id = graph.id.get() as i64;
     for reg in indexes {
         if reg.managed_companion {
-            populate_owned_companion(conn, graph_id, &reg)?;
+            populate_owned_companion(conn, graph, &reg)?;
         }
     }
     Ok(())
@@ -289,11 +288,11 @@ fn find_fts_index(graph: &RegisteredGraph, index_name: &str) -> Result<Option<Re
 
 fn populate_owned_companion(
     conn: &Arc<Connection>,
-    graph_id: i64,
+    graph: &RegisteredGraph,
     reg: &RegisteredFtsIndex,
 ) -> Result<()> {
-    let nodes = owned_nodes_table(graph_id);
-    let labels = owned_labels_table(graph_id);
+    let nodes = graph.owned_nodes_table();
+    let labels = graph.owned_labels_table();
     let companion = &reg.physical_table;
 
     let mut del = conn.prepare_internal(format!("DELETE FROM {companion}"))?;

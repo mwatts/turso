@@ -46,7 +46,7 @@ pub use lower::{ProcedureSpec, ProcedureValue};
 pub use open::{open_database, open_database_async, open_database_with_io, OpenDatabaseState};
 pub use params::{strip_explain_prefix, Parameters};
 pub use schema_init::{
-    owned_edges_table, owned_labels_table, owned_nodes_table, owned_roles_table,
+    owned_edges_table, owned_graph_prefix, owned_labels_table, owned_nodes_table, owned_roles_table,
 };
 pub use schema_state::{
     ExtensionRecord, RegisteredGraph, RegisteredRole, RegisteredSource, SchemaState, SourceKind,

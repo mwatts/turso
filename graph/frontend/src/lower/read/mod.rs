@@ -29,7 +29,6 @@ use crate::lower::ast_builder::{
 };
 use crate::lower::expr::{lower_expr, ExprScope, VarBinding};
 use crate::lower::{CompiledQuery, LowerOptions};
-use crate::schema_init::owned_labels_table;
 use crate::schema_state::{RegisteredGraph, RegisteredSource, SourceKind};
 
 /// Compiles a read-only Cypher `Query` (including `UNION` / `UNION ALL`) into
@@ -393,7 +392,7 @@ pub(super) enum ExportedKind {
     OwnedNode {
         labels_col: String,
         props_col: String,
-        graph_id: i64,
+        labels_table: String,
     },
     OwnedEdge {
         type_col: String,
@@ -418,7 +417,7 @@ pub(super) struct BoundNode {
     id_col: String,
     props_col: String,
     owned: bool,
-    graph_id: i64,
+    labels_table: String,
 }
 
 #[expect(
@@ -552,20 +551,19 @@ pub(super) fn lower_branch_with_vars(
 }
 
 pub(super) fn owned_label_exists(
-    graph_id: i64,
+    lbl_table: &str,
     node_alias: &str,
     node_id_col: &str,
     label: &str,
     lbl_alias: &str,
 ) -> Box<ast::Expr> {
-    let lbl_table = owned_labels_table(graph_id);
     exists(select_from_one(
         None,
         one_select(
             false,
             vec![result_col(lit_int(1), None)],
             Some(ast::FromClause {
-                select: table_ref(&lbl_table, Some(lbl_alias)),
+                select: table_ref(lbl_table, Some(lbl_alias)),
                 joins: Vec::new(),
             }),
             Some(bin(
