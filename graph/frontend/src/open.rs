@@ -28,7 +28,16 @@ pub struct OpenDatabaseState {
     statement: Option<Statement>,
 }
 
-#[derive(Default)]
+impl std::fmt::Debug for OpenDatabaseState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenDatabaseState")
+            .field("phase", &self.phase)
+            .field("pending_queries", &self.queries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Default)]
 enum OpenPhase {
     #[default]
     Opening,

@@ -144,7 +144,10 @@ pub(crate) fn memory_stats_mb(connection: &std::sync::Arc<turso_core::Connection
 
 /// Peak resident set size of this process in megabytes. macOS reports
 /// ru_maxrss in bytes, Linux in kilobytes.
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "libc::getrusage reads process RSS for benchmark telemetry"
+)]
 pub fn peak_rss_mb() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: getrusage writes a plain-old-data struct for our own process.
@@ -451,7 +454,6 @@ pub fn run_domain(
 
 /// Runs one domain: load, then execute its gold queries, comparing row
 /// sets (order-insensitive, stringified) against the pre-verified answer.
-#[allow(clippy::too_many_arguments)]
 fn run_domain_worker(
     domain: &str,
     graph_path: &Path,

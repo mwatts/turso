@@ -3,10 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use parking_lot::RwLock;
 use turso_ast as ast;
 use turso_core::connection::TransactionState;
-use turso_core::schema::Schema;
 use turso_core::{ConnectOpts, Connection, Database, Numeric, SessionRole, Value};
 use turso_graph_ir::{GraphId, RelationshipTypeId};
 use turso_graph_runtime::{BuildLimits, Graph};
@@ -31,8 +29,11 @@ use crate::hooks::{CachedSnapshot, ExpandEstimate, FreshnessStamp, GraphSessionS
 use crate::lower::mutation::bind_query_params;
 use crate::lower::{compile_explain_query, compile_read_query, is_mutation_query, LowerOptions};
 use crate::params::Parameters;
+use crate::port::{
+    AttachEphemeralAdapter, AttachPersistentAdapter, CatalogHostPort, DialectCatalogAdapter,
+};
 use crate::schema_init;
-use crate::schema_state::{schema_state, RegisteredGraph, SchemaState};
+use crate::schema_state::{RegisteredGraph, SchemaState};
 use crate::snapshot::build_csr_snapshot;
 use crate::statement::{DeferredStep, GraphStatement};
 use crate::vtab::register_attach_vtabs;
@@ -61,10 +62,16 @@ pub enum GraphHostMode {
 /// A graph session bound to a `turso_core::Connection`.
 pub struct GraphConnection {
     conn: Arc<Connection>,
-    mode: GraphHostMode,
+    host: Box<dyn CatalogHostPort>,
     session: Arc<GraphSessionState>,
-    ephemeral_name: Option<String>,
-    cached_schema: RwLock<Arc<Schema>>,
+}
+
+impl std::fmt::Debug for GraphConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GraphConnection")
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GraphConnection {
@@ -85,13 +92,10 @@ impl GraphConnection {
         }
         let session = Arc::new(GraphSessionState::default());
         let conn = db.connect_with_hooks(opts, session.clone())?;
-        let schema = conn.current_schema();
         Ok(Self {
             conn,
-            mode: GraphHostMode::DialectPinned,
+            host: Box::new(DialectCatalogAdapter),
             session,
-            ephemeral_name: None,
-            cached_schema: RwLock::new(schema),
         })
     }
 
@@ -105,13 +109,10 @@ impl GraphConnection {
         register_attach_vtabs(&conn, session.clone())?;
         let state = Arc::new(load_catalog_from_tables(&conn)?);
         session.set_attach_catalog(state);
-        let schema = conn.current_schema();
         Ok(Self {
             conn,
-            mode: GraphHostMode::AttachPersistent,
+            host: Box::new(AttachPersistentAdapter),
             session,
-            ephemeral_name: None,
-            cached_schema: RwLock::new(schema),
         })
     }
 
@@ -129,15 +130,13 @@ impl GraphConnection {
         let schema = conn.current_schema();
         Ok(Self {
             conn,
-            mode: GraphHostMode::AttachEphemeral,
+            host: Box::new(AttachEphemeralAdapter::new(graph_name, schema)),
             session,
-            ephemeral_name: Some(graph_name),
-            cached_schema: RwLock::new(schema),
         })
     }
 
     pub fn host_mode(&self) -> GraphHostMode {
-        self.mode
+        self.host.mode()
     }
 
     pub fn inner(&self) -> &Arc<Connection> {
@@ -154,61 +153,12 @@ impl GraphConnection {
     /// automatically in `AttachEphemeral` mode when the underlying `Schema`
     /// pointer changes.
     pub fn schema_state(&self) -> Result<Arc<SchemaState>> {
-        match self.mode {
-            GraphHostMode::DialectPinned => {
-                let current = self.conn.current_schema();
-                if let Some(state) = schema_state(&current) {
-                    return Ok(Arc::new(state.clone()));
-                }
-                Ok(Arc::new(load_catalog_from_tables(&self.conn)?))
-            }
-            GraphHostMode::AttachPersistent => {
-                if let Some(cached) = self.session.attach_catalog() {
-                    return Ok(cached);
-                }
-                let loaded = Arc::new(load_catalog_from_tables(&self.conn)?);
-                self.session.set_attach_catalog(loaded.clone());
-                Ok(loaded)
-            }
-            GraphHostMode::AttachEphemeral => {
-                let current = self.conn.current_schema();
-                let schema_changed = !Arc::ptr_eq(&self.cached_schema.read(), &current);
-                if schema_changed || self.session.attach_catalog().is_none() {
-                    let name = self.ephemeral_name.as_deref().unwrap_or("default");
-                    let inferred = Arc::new(infer_graph_from_schema(&self.conn, name));
-                    self.session.set_attach_catalog(inferred.clone());
-                    *self.cached_schema.write() = current;
-                    return Ok(inferred);
-                }
-                Ok(self
-                    .session
-                    .attach_catalog()
-                    .unwrap_or_else(|| Arc::new(SchemaState::default())))
-            }
-        }
+        self.host.load_schema_state(&self.conn, &self.session)
     }
 
     /// Reloads persisted catalog tables into the session cache.
     pub fn refresh_catalog(&self) -> Result<Arc<SchemaState>> {
-        match self.mode {
-            GraphHostMode::DialectPinned => {
-                crate::catalog::reload_dialect_schema(&self.conn)?;
-                self.schema_state()
-            }
-            GraphHostMode::AttachPersistent => {
-                let loaded = Arc::new(load_catalog_from_tables(&self.conn)?);
-                self.session.set_attach_catalog(loaded.clone());
-                *self.cached_schema.write() = self.conn.current_schema();
-                Ok(loaded)
-            }
-            GraphHostMode::AttachEphemeral => {
-                let name = self.ephemeral_name.as_deref().unwrap_or("default");
-                let inferred = Arc::new(infer_graph_from_schema(&self.conn, name));
-                self.session.set_attach_catalog(inferred.clone());
-                *self.cached_schema.write() = self.conn.current_schema();
-                Ok(inferred)
-            }
-        }
+        self.host.refresh_catalog(&self.conn, &self.session)
     }
 
     /// Lists all graphs visible to this connection.
@@ -582,12 +532,12 @@ impl GraphConnection {
 
     fn lower_options(&self) -> LowerOptions {
         LowerOptions {
-            use_typed_calls: self.mode == GraphHostMode::DialectPinned,
+            use_typed_calls: self.host.supports_typed_calls(),
         }
     }
 
     fn require_persistent_mode(&self, operation: &str) -> Result<()> {
-        if self.mode == GraphHostMode::AttachEphemeral {
+        if !self.host.allows_catalog_writes() {
             return Err(Error::catalog(format!(
                 "`{operation}` is not available in zero-DDL `AttachEphemeral` mode"
             )));
@@ -597,18 +547,8 @@ impl GraphConnection {
 
     fn sync_after_catalog_write(&self) -> Result<()> {
         self.session.invalidate_snapshots();
-        match self.mode {
-            GraphHostMode::DialectPinned => {
-                crate::catalog::reload_dialect_schema(&self.conn)?;
-            }
-            GraphHostMode::AttachPersistent => {
-                let loaded = Arc::new(load_catalog_from_tables(&self.conn)?);
-                self.session.set_attach_catalog(loaded);
-            }
-            GraphHostMode::AttachEphemeral => {}
-        }
-        *self.cached_schema.write() = self.conn.current_schema();
-        Ok(())
+        self.host
+            .sync_after_catalog_write(&self.conn, &self.session)
     }
 
     fn current_freshness_stamp(&self) -> Result<FreshnessStamp> {

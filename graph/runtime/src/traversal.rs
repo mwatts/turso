@@ -79,6 +79,16 @@ pub struct TraversalCursor {
     finished: bool,
 }
 
+impl std::fmt::Debug for TraversalCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TraversalCursor")
+            .field("finished", &self.finished)
+            .field("resolved_pairs", &self.resolved_pairs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
 pub enum TraversalStep {
     Path(Path),
     Pending,

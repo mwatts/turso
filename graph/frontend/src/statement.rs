@@ -40,6 +40,18 @@ pub struct GraphStatement {
     state: Arc<SchemaState>,
 }
 
+impl std::fmt::Debug for GraphStatement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind_name = match &self.kind {
+            ExecutionKind::Single(_) => "Single",
+            ExecutionKind::Deferred { .. } => "Deferred",
+        };
+        f.debug_struct("GraphStatement")
+            .field("kind", &kind_name)
+            .finish_non_exhaustive()
+    }
+}
+
 impl GraphStatement {
     pub(crate) fn from_core(stmt: Statement, schema: Arc<Schema>, state: Arc<SchemaState>) -> Self {
         Self {

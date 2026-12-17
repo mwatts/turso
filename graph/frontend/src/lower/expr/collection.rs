@@ -1,0 +1,366 @@
+//! Index, slice, list comprehension, `reduce(...)`, and list quantifier lowering.
+
+use turso_ast as ast;
+use turso_graph_cypher::{Expression, Literal, QuantifierKind, Spanned};
+
+use crate::error::{Error, Result};
+use crate::functions::FUNC_CYPHER_INDEX;
+use crate::lower::ast_builder::{
+    and_all, bin, cte, exists, fn_call, fn_call_star, id, is_null, lit_int, lit_null, lit_text,
+    one_select, or_all, qual, result_col, select_from_one, sorted_col, subquery, table_call,
+    table_ref, unary,
+};
+
+use super::{
+    expr_uses_var_in_numeric_op, is_json_array_expr, lower_expr, lower_json_operand, restore_var,
+    safe_json_array_expr, ExprScope, VarBinding,
+};
+
+pub(super) fn lower_index(
+    base: &Expression,
+    index: &Expression,
+    scope: &mut ExprScope<'_>,
+) -> Result<Box<ast::Expr>> {
+    let base_expr = lower_json_operand(base, scope)?;
+    let idx_expr = lower_expr(index, scope)?;
+    Ok(scope.cypher_call(FUNC_CYPHER_INDEX, "cypher_index", vec![base_expr, idx_expr]))
+}
+
+pub(super) fn lower_slice(
+    base: &Expression,
+    from: Option<&Spanned<Expression>>,
+    to: Option<&Spanned<Expression>>,
+    scope: &mut ExprScope<'_>,
+) -> Result<Box<ast::Expr>> {
+    let base_expr = lower_expr(base, scope)?;
+    let alias = scope.fresh_alias("sl");
+    let len_expr = fn_call("json_array_length", vec![base_expr.clone()]);
+
+    let mut preds = Vec::new();
+    if let Some(f) = from {
+        let f_expr = lower_expr(&f.value, scope)?;
+        let norm_from = Box::new(ast::Expr::Case {
+            base: None,
+            when_then_pairs: vec![(
+                bin(f_expr.clone(), ast::Operator::Less, lit_int(0)),
+                bin(len_expr.clone(), ast::Operator::Add, f_expr.clone()),
+            )],
+            else_expr: Some(f_expr),
+        });
+        preds.push(bin(
+            qual(&alias, "key"),
+            ast::Operator::GreaterEquals,
+            norm_from,
+        ));
+    }
+    if let Some(t) = to {
+        let t_expr = lower_expr(&t.value, scope)?;
+        let norm_to = Box::new(ast::Expr::Case {
+            base: None,
+            when_then_pairs: vec![(
+                bin(t_expr.clone(), ast::Operator::Less, lit_int(0)),
+                bin(len_expr, ast::Operator::Add, t_expr.clone()),
+            )],
+            else_expr: Some(t_expr),
+        });
+        preds.push(bin(qual(&alias, "key"), ast::Operator::Less, norm_to));
+    }
+
+    let safe_base = safe_json_array_expr(base_expr.clone());
+    let sel = select_from_one(
+        None,
+        one_select(
+            false,
+            vec![result_col(
+                fn_call(
+                    "coalesce",
+                    vec![
+                        fn_call("json_group_array", vec![qual(&alias, "value")]),
+                        lit_text("[]"),
+                    ],
+                ),
+                None,
+            )],
+            Some(ast::FromClause {
+                select: table_call("json_each", vec![safe_base], Some(&alias)),
+                joins: Vec::new(),
+            }),
+            and_all(preds),
+            None,
+        ),
+        Vec::new(),
+        None,
+    );
+    Ok(Box::new(ast::Expr::Case {
+        base: None,
+        when_then_pairs: vec![(is_json_array_expr(base_expr), subquery(sel))],
+        else_expr: Some(lit_null()),
+    }))
+}
+
+pub(super) fn lower_list_comprehension(
+    var: &str,
+    list: &Expression,
+    predicate: Option<&Spanned<Expression>>,
+    map: Option<&Spanned<Expression>>,
+    scope: &mut ExprScope<'_>,
+) -> Result<Box<ast::Expr>> {
+    let list_expr = lower_expr(list, scope)?;
+    let alias = scope.fresh_alias("lc");
+    let prev = scope.vars.insert(
+        var.to_owned(),
+        VarBinding::Scalar {
+            expr: qual(&alias, "value"),
+        },
+    );
+    let pred_expr = predicate.map(|p| lower_expr(&p.value, scope)).transpose()?;
+    let map_expr = match map {
+        Some(m) => lower_expr(&m.value, scope)?,
+        None => qual(&alias, "value"),
+    };
+    restore_var(scope, var, prev);
+
+    let safe_list = safe_json_array_expr(list_expr.clone());
+    let sel = select_from_one(
+        None,
+        one_select(
+            false,
+            vec![result_col(
+                fn_call(
+                    "coalesce",
+                    vec![fn_call("json_group_array", vec![map_expr]), lit_text("[]")],
+                ),
+                None,
+            )],
+            Some(ast::FromClause {
+                select: table_call("json_each", vec![safe_list], Some(&alias)),
+                joins: Vec::new(),
+            }),
+            pred_expr,
+            None,
+        ),
+        Vec::new(),
+        None,
+    );
+    Ok(Box::new(ast::Expr::Case {
+        base: None,
+        when_then_pairs: vec![(is_json_array_expr(list_expr), subquery(sel))],
+        else_expr: Some(lit_null()),
+    }))
+}
+
+pub(super) fn lower_reduce(
+    acc_var: &str,
+    initial: &Expression,
+    item_var: &str,
+    list: &Expression,
+    step: &Expression,
+    scope: &mut ExprScope<'_>,
+) -> Result<Box<ast::Expr>> {
+    let init_expr = lower_expr(initial, scope)?;
+    let list_expr = lower_expr(list, scope)?;
+    let cte_name = scope.fresh_alias("red");
+    let rec_alias = scope.fresh_alias("rr");
+
+    let item_path = bin(
+        bin(
+            lit_text("$["),
+            ast::Operator::Concat,
+            qual(&rec_alias, "idx"),
+        ),
+        ast::Operator::Concat,
+        lit_text("]"),
+    );
+    let item_expr = fn_call("json_extract", vec![list_expr.clone(), item_path]);
+
+    let prev_acc = scope.vars.insert(
+        acc_var.to_owned(),
+        VarBinding::Scalar {
+            expr: qual(&rec_alias, "acc"),
+        },
+    );
+    let prev_item = scope
+        .vars
+        .insert(item_var.to_owned(), VarBinding::Scalar { expr: item_expr });
+    let step_expr = lower_expr(step, scope)?;
+    restore_var(scope, item_var, prev_item);
+    restore_var(scope, acc_var, prev_acc);
+
+    let base_sel = one_select(
+        false,
+        vec![
+            result_col(lit_int(0), Some("idx")),
+            result_col(init_expr, Some("acc")),
+        ],
+        None,
+        None,
+        None,
+    );
+    let step_sel = one_select(
+        false,
+        vec![
+            result_col(
+                bin(qual(&rec_alias, "idx"), ast::Operator::Add, lit_int(1)),
+                None,
+            ),
+            result_col(step_expr, None),
+        ],
+        Some(ast::FromClause {
+            select: table_ref(&cte_name, Some(&rec_alias)),
+            joins: Vec::new(),
+        }),
+        Some(bin(
+            qual(&rec_alias, "idx"),
+            ast::Operator::Less,
+            fn_call("json_array_length", vec![list_expr.clone()]),
+        )),
+        None,
+    );
+    let cte_sel = ast::Select {
+        with: None,
+        body: ast::SelectBody {
+            select: base_sel,
+            compounds: vec![ast::CompoundSelect {
+                operator: ast::CompoundOperator::UnionAll,
+                select: step_sel,
+            }],
+        },
+        order_by: Vec::new(),
+        limit: None,
+    };
+
+    let outer = select_from_one(
+        Some(ast::With {
+            recursive: true,
+            ctes: vec![cte(&cte_name, &["idx", "acc"], cte_sel)],
+        }),
+        one_select(
+            false,
+            vec![result_col(id("acc"), None)],
+            Some(ast::FromClause {
+                select: table_ref(&cte_name, None),
+                joins: Vec::new(),
+            }),
+            None,
+            None,
+        ),
+        vec![sorted_col(id("idx"), true)],
+        Some(ast::Limit {
+            expr: lit_int(1),
+            offset: None,
+        }),
+    );
+
+    Ok(Box::new(ast::Expr::Case {
+        base: None,
+        when_then_pairs: vec![(is_null(list_expr), lit_null())],
+        else_expr: Some(subquery(outer)),
+    }))
+}
+
+pub(super) fn lower_quantifier(
+    kind: QuantifierKind,
+    var: &str,
+    list: &Expression,
+    predicate: &Expression,
+    scope: &mut ExprScope<'_>,
+) -> Result<Box<ast::Expr>> {
+    if let Expression::List(items) = list {
+        let non_numeric_list = !items.is_empty()
+            && items.iter().all(|item| {
+                matches!(
+                    item.value,
+                    Expression::Literal(Literal::Text(_) | Literal::Boolean(_))
+                )
+            });
+        if non_numeric_list && expr_uses_var_in_numeric_op(predicate, var) {
+            return Err(Error::cypher(
+                crate::error::STATUS_SYNTAX_ERROR,
+                format!(
+                    "InvalidArgumentType: arithmetic operator cannot be applied to non-numeric `{var}`"
+                ),
+            ));
+        }
+    }
+    let list_expr = lower_expr(list, scope)?;
+    let q_alias = scope.fresh_alias("q");
+    let prev = scope.vars.insert(
+        var.to_owned(),
+        VarBinding::Scalar {
+            expr: qual(&q_alias, "value"),
+        },
+    );
+    let pred_expr = lower_expr(predicate, scope)?;
+    restore_var(scope, var, prev);
+
+    let safe_list = safe_json_array_expr(list_expr.clone());
+    let from = Some(ast::FromClause {
+        select: table_call("json_each", vec![safe_list], Some(&q_alias)),
+        joins: Vec::new(),
+    });
+    let result = match kind {
+        QuantifierKind::Any => {
+            let sel = select_from_one(
+                None,
+                one_select(
+                    false,
+                    vec![result_col(lit_int(1), None)],
+                    from,
+                    Some(pred_expr),
+                    None,
+                ),
+                Vec::new(),
+                None,
+            );
+            exists(sel)
+        }
+        QuantifierKind::None => {
+            let sel = select_from_one(
+                None,
+                one_select(
+                    false,
+                    vec![result_col(lit_int(1), None)],
+                    from,
+                    Some(pred_expr),
+                    None,
+                ),
+                Vec::new(),
+                None,
+            );
+            unary(ast::UnaryOperator::Not, exists(sel))
+        }
+        QuantifierKind::All => {
+            let neg = or_all(vec![
+                unary(ast::UnaryOperator::Not, pred_expr.clone()),
+                is_null(pred_expr),
+            ]);
+            let sel = select_from_one(
+                None,
+                one_select(false, vec![result_col(lit_int(1), None)], from, neg, None),
+                Vec::new(),
+                None,
+            );
+            unary(ast::UnaryOperator::Not, exists(sel))
+        }
+        QuantifierKind::Single => {
+            let sel = select_from_one(
+                None,
+                one_select(
+                    false,
+                    vec![result_col(fn_call_star("count"), None)],
+                    from,
+                    Some(pred_expr),
+                    None,
+                ),
+                Vec::new(),
+                None,
+            );
+            bin(subquery(sel), ast::Operator::Equals, lit_int(1))
+        }
+    };
+    Ok(Box::new(ast::Expr::Case {
+        base: None,
+        when_then_pairs: vec![(is_json_array_expr(list_expr), result)],
+        else_expr: Some(lit_null()),
+    }))
+}

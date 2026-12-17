@@ -67,6 +67,16 @@ pub struct Graph {
     relationship_count: usize,
 }
 
+impl std::fmt::Debug for Graph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Graph")
+            .field("nodes", &self.nodes.len())
+            .field("relationship_count", &self.relationship_count)
+            .field("partitions", &self.adjacency.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Graph {
     pub fn build(
         nodes: impl IntoIterator<Item = NodeId>,
@@ -333,6 +343,14 @@ struct Lane {
 /// is emitted, matching the old merge's self-loop dedup.
 pub struct NeighborCursor {
     lanes: Vec<Lane>,
+}
+
+impl std::fmt::Debug for NeighborCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeighborCursor")
+            .field("lanes", &self.lanes.len())
+            .finish()
+    }
 }
 
 impl Iterator for NeighborCursor {
