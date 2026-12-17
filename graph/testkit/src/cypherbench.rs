@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use turso_core::{Numeric, Value};
 use turso_graph_frontend::Parameters;
+use turso_graph_ir::ValueType;
 
 use crate::runner::{empty_fixture, GraphFixture};
 
@@ -21,10 +22,12 @@ use crate::runner::{empty_fixture, GraphFixture};
 /// canonicalization `canonicalize_json_number` applies to the gold side, so
 /// `1.0`, `1e0`, and any equal double converge on one textual form
 /// regardless of which side produced it.
-fn stringify_observed(value: Value) -> String {
-    match value {
-        Value::Numeric(Numeric::Float(f)) => format!("{:?}", f64::from(f)),
-        other => other.to_string(),
+fn stringify_observed(value: Value, col_type: Option<&ValueType>) -> String {
+    match (value, col_type) {
+        (Value::Numeric(Numeric::Integer(0)), Some(ValueType::Boolean)) => "false".to_owned(),
+        (Value::Numeric(Numeric::Integer(_)), Some(ValueType::Boolean)) => "true".to_owned(),
+        (Value::Numeric(Numeric::Float(f)), _) => format!("{:?}", f64::from(f)),
+        (other, _) => other.to_string(),
     }
 }
 
@@ -486,12 +489,18 @@ fn run_domain_worker(
         notify_started(&task.qid);
         let query_started = Instant::now();
         eprintln!("  [{}] start", task.qid);
-        match fixture.session.query(&task.gold_cypher, &parameters) {
-            Ok(rows) => {
+        match fixture.session.execute(&task.gold_cypher, &parameters) {
+            Ok(result) => {
                 query_ms_total += query_started.elapsed().as_millis() as u64;
-                let mut observed: Vec<Vec<String>> = rows
+                let mut observed: Vec<Vec<String>> = result
+                    .rows
                     .into_iter()
-                    .map(|row| row.into_iter().map(stringify_observed).collect())
+                    .map(|row| {
+                        row.into_iter()
+                            .enumerate()
+                            .map(|(idx, val)| stringify_observed(val, result.result_types.get(idx)))
+                            .collect()
+                    })
                     .collect();
                 let expected: Vec<Vec<serde_json::Value>> =
                     serde_json::from_str(&task.answer_json).unwrap_or_default();
@@ -524,9 +533,8 @@ fn run_domain_worker(
                     "mismatched"
                 };
                 let sample = |rows: &[Vec<String>]| {
-                    let mut text = format!("{rows:?}");
-                    text.truncate(220);
-                    text
+                    let text = format!("{rows:?}");
+                    text.chars().take(220).collect::<String>()
                 };
                 record(QueryDetail {
                     qid: task.qid.clone(),

@@ -132,10 +132,23 @@ pub(crate) fn lower_pattern_subquery(
     };
 
     let result = (|| -> Result<ast::Select> {
+        let mut match_edge_ids = Vec::new();
         for element in &paths.elements {
             match element {
-                PatternElement::Path(path) => stage.lower_path(path, false)?,
+                PatternElement::Path(path) => stage.lower_path(path, false, &mut match_edge_ids)?,
                 PatternElement::Roles(roles) => stage.lower_roles(roles, false)?,
+            }
+        }
+        for i in 0..match_edge_ids.len() {
+            for j in (i + 1)..match_edge_ids.len() {
+                stage.push_filter(
+                    bin(
+                        match_edge_ids[i].clone(),
+                        ast::Operator::NotEquals,
+                        match_edge_ids[j].clone(),
+                    ),
+                    false,
+                );
             }
         }
         if let Some(pred) = predicate {
@@ -262,10 +275,27 @@ impl<'a> StageBuilder<'a> {
     }
 
     fn lower_match(&mut self, clause: &MatchClause) -> Result<()> {
+        let mut match_edge_ids = Vec::new();
         for element in &clause.paths.elements {
             match element {
-                PatternElement::Path(path) => self.lower_path(path, clause.optional)?,
+                PatternElement::Path(path) => {
+                    self.lower_path(path, clause.optional, &mut match_edge_ids)?;
+                }
                 PatternElement::Roles(roles) => self.lower_roles(roles, clause.optional)?,
+            }
+        }
+        // Cypher relationship isomorphism: within one MATCH clause, distinct
+        // fixed-length relationship patterns cannot bind the same edge.
+        for i in 0..match_edge_ids.len() {
+            for j in (i + 1)..match_edge_ids.len() {
+                self.push_filter(
+                    bin(
+                        match_edge_ids[i].clone(),
+                        ast::Operator::NotEquals,
+                        match_edge_ids[j].clone(),
+                    ),
+                    clause.optional,
+                );
             }
         }
         if let Some(pred) = &clause.predicate {
@@ -287,7 +317,13 @@ impl<'a> StageBuilder<'a> {
         Ok(())
     }
 
-    fn lower_path(&mut self, path: &PathPattern, optional: bool) -> Result<()> {
+    #[expect(clippy::vec_box, reason = "turso_ast stores expressions boxed")]
+    fn lower_path(
+        &mut self,
+        path: &PathPattern,
+        optional: bool,
+        match_edge_ids: &mut Vec<Box<ast::Expr>>,
+    ) -> Result<()> {
         if let Some(pvar) = &path.variable {
             if self.scope.vars.contains_key(&pvar.value) {
                 return Err(Error::cypher(
@@ -322,6 +358,7 @@ impl<'a> StageBuilder<'a> {
                 let (next_node, edge_id_e) =
                     self.lower_fixed_step(&prev_node, rel, next_node_pat, optional)?;
                 path_nodes.push(qual(&next_node.alias, &next_node.id_col));
+                match_edge_ids.push(edge_id_e.clone());
                 path_rels.push(edge_id_e);
                 prev_node = next_node;
             }
@@ -551,6 +588,15 @@ impl<'a> StageBuilder<'a> {
     }
 
     fn bind_node(&mut self, pat: &NodePattern, optional: bool) -> Result<BoundNode> {
+        self.bind_node_with_target(pat, optional, None)
+    }
+
+    fn bind_node_with_target(
+        &mut self,
+        pat: &NodePattern,
+        optional: bool,
+        target_id: Option<Box<ast::Expr>>,
+    ) -> Result<BoundNode> {
         if let Some(var) = &pat.variable {
             if let Some(existing) = self.scope.vars.get(&var.value).cloned() {
                 let bound = match existing {
@@ -584,6 +630,16 @@ impl<'a> StageBuilder<'a> {
                         ));
                     }
                 };
+                if let Some(tid) = target_id {
+                    self.push_filter(
+                        bin(
+                            qual(&bound.alias, &bound.id_col),
+                            ast::Operator::Equals,
+                            tid,
+                        ),
+                        optional,
+                    );
+                }
                 self.add_node_filters(&bound, pat, optional)?;
                 return Ok(bound);
             }
@@ -594,29 +650,85 @@ impl<'a> StageBuilder<'a> {
         if self.graph.owned {
             let table_name = owned_nodes_table(graph_id);
             let mut join_conds = Vec::new();
-            // If a label is specified, drive via the inverted label table for
-            // indexed lookup, joining the node row by PK `id`.
-            if let Some(first_lbl) = pat.labels.first() {
-                let lbl_alias = self.fresh_alias("l");
-                let lbl_table = owned_labels_table(graph_id);
-                let lbl_pred = bin(
-                    qual(&lbl_alias, "label"),
-                    ast::Operator::Equals,
-                    lit_text(&first_lbl.value),
-                );
-                self.push_table(
-                    table_ref(&lbl_table, Some(&lbl_alias)),
-                    optional,
-                    Some(lbl_pred),
-                );
-                join_conds.push(bin(
-                    qual(&alias, "id"),
-                    ast::Operator::Equals,
-                    qual(&lbl_alias, "nid"),
-                ));
+            if let Some(tid) = target_id {
+                if optional {
+                    // For OPTIONAL MATCH, probe the inverted label table by PK
+                    // `(label, target_id)` first so a label mismatch leaves both
+                    // `l` and `n` NULL without any Cartesian scan.
+                    if let Some(first_lbl) = pat.labels.first() {
+                        let lbl_alias = self.fresh_alias("l");
+                        let lbl_table = owned_labels_table(graph_id);
+                        let lbl_on = and_all(vec![
+                            bin(
+                                qual(&lbl_alias, "label"),
+                                ast::Operator::Equals,
+                                lit_text(&first_lbl.value),
+                            ),
+                            bin(qual(&lbl_alias, "nid"), ast::Operator::Equals, tid),
+                        ]);
+                        self.push_table(table_ref(&lbl_table, Some(&lbl_alias)), true, lbl_on);
+                        join_conds.push(bin(
+                            qual(&alias, "id"),
+                            ast::Operator::Equals,
+                            qual(&lbl_alias, "nid"),
+                        ));
+                    } else {
+                        join_conds.push(bin(qual(&alias, "id"), ast::Operator::Equals, tid));
+                    }
+                    let on = and_all(join_conds);
+                    self.push_table(table_ref(&table_name, Some(&alias)), true, on);
+                } else {
+                    // For INNER MATCH, link `n.id = target_id` directly so the
+                    // join-order optimizer sees the direct `n <-> edge` predicate
+                    // from either end of a multi-hop path, then check `l` by PK.
+                    self.push_table(
+                        table_ref(&table_name, Some(&alias)),
+                        false,
+                        Some(bin(qual(&alias, "id"), ast::Operator::Equals, tid)),
+                    );
+                    if let Some(first_lbl) = pat.labels.first() {
+                        let lbl_alias = self.fresh_alias("l");
+                        let lbl_table = owned_labels_table(graph_id);
+                        let lbl_on = and_all(vec![
+                            bin(
+                                qual(&lbl_alias, "label"),
+                                ast::Operator::Equals,
+                                lit_text(&first_lbl.value),
+                            ),
+                            bin(
+                                qual(&lbl_alias, "nid"),
+                                ast::Operator::Equals,
+                                qual(&alias, "id"),
+                            ),
+                        ]);
+                        self.push_table(table_ref(&lbl_table, Some(&lbl_alias)), false, lbl_on);
+                    }
+                }
+            } else {
+                // Anchor node (no incoming step): drive via the inverted label
+                // table for indexed label lookup, joining the node row by PK `id`.
+                if let Some(first_lbl) = pat.labels.first() {
+                    let lbl_alias = self.fresh_alias("l");
+                    let lbl_table = owned_labels_table(graph_id);
+                    let lbl_pred = bin(
+                        qual(&lbl_alias, "label"),
+                        ast::Operator::Equals,
+                        lit_text(&first_lbl.value),
+                    );
+                    self.push_table(
+                        table_ref(&lbl_table, Some(&lbl_alias)),
+                        optional,
+                        Some(lbl_pred),
+                    );
+                    join_conds.push(bin(
+                        qual(&alias, "id"),
+                        ast::Operator::Equals,
+                        qual(&lbl_alias, "nid"),
+                    ));
+                }
+                let on = and_all(join_conds);
+                self.push_table(table_ref(&table_name, Some(&alias)), optional, on);
             }
-            let on = and_all(join_conds);
-            self.push_table(table_ref(&table_name, Some(&alias)), optional, on);
             let bound = BoundNode {
                 alias: alias.clone(),
                 id_col: "id".to_owned(),
@@ -639,7 +751,9 @@ impl<'a> StageBuilder<'a> {
             Ok(bound)
         } else {
             let source = resolve_adopted_node_source(self.graph, &pat.labels)?;
-            self.push_table(table_ref(&source.table_name, Some(&alias)), optional, None);
+            let on =
+                target_id.map(|tid| bin(qual(&alias, &source.id_col), ast::Operator::Equals, tid));
+            self.push_table(table_ref(&source.table_name, Some(&alias)), optional, on);
             let bound = BoundNode {
                 alias: alias.clone(),
                 id_col: source.id_col.clone(),
@@ -846,18 +960,12 @@ impl<'a> StageBuilder<'a> {
             }
         }
 
-        let next_node = self.bind_node(next_pat, optional)?;
-        let next_id = qual(&next_node.alias, &next_node.id_col);
-        let endpoint_cond = match rel.direction {
-            Direction::Outgoing => bin(next_id, ast::Operator::Equals, qual(&edge_alias, &end_col)),
-            Direction::Incoming => bin(
-                next_id,
-                ast::Operator::Equals,
-                qual(&edge_alias, &start_col),
-            ),
+        let target_id = match rel.direction {
+            Direction::Outgoing => qual(&edge_alias, &end_col),
+            Direction::Incoming => qual(&edge_alias, &start_col),
             Direction::Both => {
                 let prev_id = qual(&prev.alias, &prev.id_col);
-                let case_other = Box::new(ast::Expr::Case {
+                Box::new(ast::Expr::Case {
                     base: None,
                     when_then_pairs: vec![(
                         bin(
@@ -868,11 +976,10 @@ impl<'a> StageBuilder<'a> {
                         qual(&edge_alias, &end_col),
                     )],
                     else_expr: Some(qual(&edge_alias, &start_col)),
-                });
-                bin(next_id, ast::Operator::Equals, case_other)
+                })
             }
         };
-        self.push_filter(endpoint_cond, optional);
+        let next_node = self.bind_node_with_target(next_pat, optional, Some(target_id))?;
         Ok((next_node, edge_id_expr))
     }
 
@@ -1145,15 +1252,8 @@ impl<'a> StageBuilder<'a> {
             }
         }
 
-        let next_node = self.bind_node(next_pat, optional)?;
-        self.push_filter(
-            bin(
-                qual(&next_node.alias, &next_node.id_col),
-                ast::Operator::Equals,
-                qual(&vlp_alias, "end_id"),
-            ),
-            optional,
-        );
+        let next_node =
+            self.bind_node_with_target(next_pat, optional, Some(qual(&vlp_alias, "end_id")))?;
         Ok((next_node, qual(&vlp_alias, "hops"), rels_json_expr))
     }
 
@@ -1175,11 +1275,14 @@ impl<'a> StageBuilder<'a> {
     }
 
     fn lower_call_subquery(&mut self, sub_query: &Query) -> Result<()> {
-        // Compile CALL { ... } as a correlated LATERAL subquery seeded with the
-        // outer scope bindings so `CALL { WITH g MATCH ... }` keeps entity types.
+        // Compile CALL { ... } (including UNION / UNION ALL branches) as a
+        // subquery seeded with outer scope bindings so `CALL { WITH x MATCH ... }`
+        // and entity-returning `CALL { ... RETURN n UNION ... }` preserve entity
+        // metadata across the subquery boundary.
         let mut sub_ctes = Vec::new();
         let mut sub_recursive = false;
-        let (sub_select, _) = lower_branch_with_vars(
+        let outer_vars = self.scope.vars.clone();
+        let (first, _, first_exported) = lower_branch_with_vars(
             self.graph,
             &sub_query.clauses,
             self.scope.options,
@@ -1188,31 +1291,156 @@ impl<'a> StageBuilder<'a> {
             &mut self.scope.alias_seq,
             &mut self.scope.params,
             &mut self.scope.param_order,
-            Some(self.scope.vars.clone()),
+            Some(outer_vars.clone()),
+            true,
         )?;
-        let sub_with = (!sub_ctes.is_empty()).then_some(ast::With {
-            recursive: sub_recursive,
-            ctes: sub_ctes,
-        });
-        let sub_select = ast::Select {
-            with: sub_with,
-            ..sub_select
-        };
-        let sub_alias = self.fresh_alias("call");
-        if let Some(Clause::Return(ret)) = sub_query.clauses.last().map(|c| &c.value) {
-            for (idx, item) in ret.items.iter().enumerate() {
-                if let ProjectionItem::Expression { expression, alias } = item {
-                    let col_name = projection_alias(expression, alias.as_ref(), idx);
-                    self.scope.vars.insert(
-                        col_name.clone(),
-                        VarBinding::Scalar {
-                            expr: qual(&sub_alias, &col_name),
-                        },
-                    );
-                }
+
+        let mut compounds = Vec::with_capacity(sub_query.unions.len());
+        let mut entity_columns_compatible = true;
+        for branch in &sub_query.unions {
+            let (sel, _, branch_exported) = lower_branch_with_vars(
+                self.graph,
+                &branch.clauses,
+                self.scope.options,
+                &mut sub_ctes,
+                &mut sub_recursive,
+                &mut self.scope.alias_seq,
+                &mut self.scope.params,
+                &mut self.scope.param_order,
+                Some(outer_vars.clone()),
+                true,
+            )?;
+            if branch_exported.len() != first_exported.len()
+                || branch_exported
+                    .iter()
+                    .zip(&first_exported)
+                    .any(|((_, a), (_, b))| a.column_arity() != b.column_arity())
+            {
+                entity_columns_compatible = false;
+                break;
             }
+            compounds.push(ast::CompoundSelect {
+                operator: if branch.all {
+                    ast::CompoundOperator::UnionAll
+                } else {
+                    ast::CompoundOperator::Union
+                },
+                select: sel.body.select,
+            });
         }
-        self.push_table(lateral_subquery(sub_select, &sub_alias), false, None);
+
+        let (sub_select, exported) = if entity_columns_compatible {
+            let sub_with = (!sub_ctes.is_empty()).then_some(ast::With {
+                recursive: sub_recursive,
+                ctes: sub_ctes,
+            });
+            let sel = ast::Select {
+                with: sub_with,
+                body: ast::SelectBody {
+                    select: first.body.select,
+                    compounds,
+                },
+                order_by: first.order_by,
+                limit: first.limit,
+            };
+            (sel, first_exported)
+        } else {
+            let mut scalar_ctes = Vec::new();
+            let mut scalar_recursive = false;
+            let (first_s, _, first_s_exported) = lower_branch_with_vars(
+                self.graph,
+                &sub_query.clauses,
+                self.scope.options,
+                &mut scalar_ctes,
+                &mut scalar_recursive,
+                &mut self.scope.alias_seq,
+                &mut self.scope.params,
+                &mut self.scope.param_order,
+                Some(outer_vars.clone()),
+                false,
+            )?;
+            let mut scalar_compounds = Vec::with_capacity(sub_query.unions.len());
+            for branch in &sub_query.unions {
+                let (sel, _, _) = lower_branch_with_vars(
+                    self.graph,
+                    &branch.clauses,
+                    self.scope.options,
+                    &mut scalar_ctes,
+                    &mut scalar_recursive,
+                    &mut self.scope.alias_seq,
+                    &mut self.scope.params,
+                    &mut self.scope.param_order,
+                    Some(outer_vars.clone()),
+                    false,
+                )?;
+                scalar_compounds.push(ast::CompoundSelect {
+                    operator: if branch.all {
+                        ast::CompoundOperator::UnionAll
+                    } else {
+                        ast::CompoundOperator::Union
+                    },
+                    select: sel.body.select,
+                });
+            }
+            let sub_with = (!scalar_ctes.is_empty()).then_some(ast::With {
+                recursive: scalar_recursive,
+                ctes: scalar_ctes,
+            });
+            let sel = ast::Select {
+                with: sub_with,
+                body: ast::SelectBody {
+                    select: first_s.body.select,
+                    compounds: scalar_compounds,
+                },
+                order_by: first_s.order_by,
+                limit: first_s.limit,
+            };
+            (sel, first_s_exported)
+        };
+
+        let sub_alias = self.fresh_alias("call");
+        for (var_name, kind) in exported {
+            let binding = match kind {
+                ExportedKind::Scalar => VarBinding::Scalar {
+                    expr: qual(&sub_alias, &var_name),
+                },
+                ExportedKind::OwnedNode {
+                    labels_col,
+                    props_col,
+                    graph_id,
+                } => VarBinding::OwnedNode {
+                    alias: sub_alias.clone(),
+                    id_col: var_name.clone(),
+                    labels_col,
+                    props_col,
+                    graph_id,
+                },
+                ExportedKind::OwnedEdge {
+                    type_col,
+                    src_col,
+                    dst_col,
+                    props_col,
+                } => VarBinding::OwnedEdge {
+                    alias: sub_alias.clone(),
+                    id_col: var_name.clone(),
+                    type_col,
+                    src_col,
+                    dst_col,
+                    props_col,
+                },
+            };
+            self.scope.vars.insert(var_name, binding);
+        }
+        let sub_table = if self.base.is_some() {
+            lateral_subquery(sub_select, &sub_alias)
+        } else {
+            Box::new(ast::SelectTable::Select {
+                select: sub_select,
+                alias: Some(ast::As::As(name(&sub_alias))),
+                lateral: false,
+            })
+        };
+        self.push_table(sub_table, false, None);
         Ok(())
     }
 
@@ -1460,12 +1688,15 @@ impl<'a> StageBuilder<'a> {
     fn finish_projection(
         &mut self,
         proj: &ProjectionClause,
-    ) -> Result<(ast::Select, Vec<turso_graph_ir::ValueType>)> {
+        export_entities: bool,
+    ) -> Result<LoweredBranch> {
         let mut columns = Vec::new();
+        let mut col_names = Vec::new();
         let mut result_types = Vec::new();
         let mut has_agg = false;
         let mut non_agg_exprs = Vec::new();
         let mut alias_map: HashMap<String, Box<ast::Expr>> = HashMap::new();
+        let mut exported: Vec<(String, ExportedKind)> = Vec::new();
 
         for (idx, item) in proj.items.iter().enumerate() {
             match item {
@@ -1475,15 +1706,47 @@ impl<'a> StageBuilder<'a> {
                     for var_name in names {
                         let var_expr = Expression::Variable(var_name.clone());
                         result_types.push(infer_expr_type(&var_expr, &self.scope.vars));
-                        let expr = lower_expr(&var_expr, &mut self.scope)?;
-                        alias_map.insert(var_name.clone(), expr.clone());
-                        non_agg_exprs.push(expr.clone());
-                        columns.push(result_col(expr, Some(&var_name)));
+                        if export_entities {
+                            self.push_with_var_export(
+                                &var_name,
+                                &var_name,
+                                &mut columns,
+                                &mut col_names,
+                                &mut non_agg_exprs,
+                                &mut alias_map,
+                                &mut exported,
+                            )?;
+                        } else {
+                            let expr = lower_expr(&var_expr, &mut self.scope)?;
+                            alias_map.insert(var_name.clone(), expr.clone());
+                            non_agg_exprs.push(expr.clone());
+                            columns.push(result_col(expr, Some(&var_name)));
+                            exported.push((var_name, ExportedKind::Scalar));
+                        }
                     }
                 }
                 ProjectionItem::Expression { expression, alias } => {
                     let col_alias = projection_alias(expression, alias.as_ref(), idx);
                     result_types.push(infer_expr_type(&expression.value, &self.scope.vars));
+                    if export_entities {
+                        if let Expression::Variable(src_var) = &expression.value {
+                            if matches!(
+                                self.scope.vars.get(src_var),
+                                Some(VarBinding::OwnedNode { .. } | VarBinding::OwnedEdge { .. })
+                            ) {
+                                self.push_with_var_export(
+                                    src_var,
+                                    &col_alias,
+                                    &mut columns,
+                                    &mut col_names,
+                                    &mut non_agg_exprs,
+                                    &mut alias_map,
+                                    &mut exported,
+                                )?;
+                                continue;
+                            }
+                        }
+                    }
                     let lowered = lower_expr(&expression.value, &mut self.scope)?;
                     if contains_aggregate(&expression.value) {
                         has_agg = true;
@@ -1492,13 +1755,14 @@ impl<'a> StageBuilder<'a> {
                     }
                     alias_map.insert(col_alias.clone(), lowered.clone());
                     columns.push(result_col(lowered, Some(&col_alias)));
+                    exported.push((col_alias, ExportedKind::Scalar));
                 }
             }
         }
 
         let sel =
             self.build_projection_select(proj, columns, has_agg, non_agg_exprs, &alias_map)?;
-        Ok((sel, result_types))
+        Ok((sel, result_types, exported))
     }
 
     #[expect(clippy::vec_box, reason = "turso_ast stores expressions boxed")]
@@ -1579,6 +1843,12 @@ impl<'a> StageBuilder<'a> {
     }
 }
 
+type LoweredBranch = (
+    ast::Select,
+    Vec<turso_graph_ir::ValueType>,
+    Vec<(String, ExportedKind)>,
+);
+
 enum ExportedKind {
     Scalar,
     OwnedNode {
@@ -1592,6 +1862,16 @@ enum ExportedKind {
         dst_col: String,
         props_col: String,
     },
+}
+
+impl ExportedKind {
+    fn column_arity(&self) -> usize {
+        match self {
+            Self::Scalar => 1,
+            Self::OwnedNode { .. } => 3,
+            Self::OwnedEdge { .. } => 5,
+        }
+    }
 }
 
 struct BoundNode {
@@ -1616,7 +1896,7 @@ fn lower_branch(
     shared_params: &mut HashMap<String, u32>,
     shared_param_order: &mut Vec<String>,
 ) -> Result<(ast::Select, Vec<turso_graph_ir::ValueType>)> {
-    lower_branch_with_vars(
+    let (sel, types, _) = lower_branch_with_vars(
         graph,
         clauses,
         options,
@@ -1626,7 +1906,9 @@ fn lower_branch(
         shared_params,
         shared_param_order,
         None,
-    )
+        false,
+    )?;
+    Ok((sel, types))
 }
 
 #[expect(
@@ -1643,7 +1925,8 @@ fn lower_branch_with_vars(
     shared_params: &mut HashMap<String, u32>,
     shared_param_order: &mut Vec<String>,
     initial_vars: Option<HashMap<String, VarBinding>>,
-) -> Result<(ast::Select, Vec<turso_graph_ir::ValueType>)> {
+    export_entities: bool,
+) -> Result<LoweredBranch> {
     let mut stage = StageBuilder::new(
         graph,
         options,
@@ -1658,7 +1941,7 @@ fn lower_branch_with_vars(
         stage.scope.vars = vars;
     }
 
-    let result = (|| -> Result<(ast::Select, Vec<turso_graph_ir::ValueType>)> {
+    let result = (|| -> Result<LoweredBranch> {
         for (idx, clause) in clauses.iter().enumerate() {
             match &clause.value {
                 Clause::Match(m) => stage.lower_match(m)?,
@@ -1700,7 +1983,7 @@ fn lower_branch_with_vars(
                         stage.lower_with(with_proj)?;
                     }
                 }
-                Clause::Return(ret) => return stage.finish_projection(ret),
+                Clause::Return(ret) => return stage.finish_projection(ret, export_entities),
                 other => {
                     return Err(Error::not_supported(format!(
                         "clause `{other:?}` is not valid in a read-only query"

@@ -479,9 +479,10 @@ fn lower_property(
             | Some(VarBinding::OwnedEdge {
                 alias, props_col, ..
             }) => {
-                // Uses core/json in-place SIMD JSONB path lookup directly.
+                // Uses core/json in-place JSONB path lookup and renders array/object
+                // values as RFC 8259 JSON text instead of raw binary JSONB blobs.
                 return Ok(fn_call(
-                    "jsonb_extract",
+                    "json_extract",
                     vec![qual(alias, props_col), json_path_literal(prop)],
                 ));
             }
@@ -624,18 +625,7 @@ fn lower_slice(
     );
     Ok(Box::new(ast::Expr::Case {
         base: None,
-        when_then_pairs: vec![(
-            bin(
-                fn_call("json_valid", vec![base_expr.clone()]),
-                ast::Operator::And,
-                bin(
-                    fn_call("json_type", vec![base_expr]),
-                    ast::Operator::Equals,
-                    lit_text("array"),
-                ),
-            ),
-            subquery(sel),
-        )],
+        when_then_pairs: vec![(is_json_array_expr(base_expr), subquery(sel))],
         else_expr: Some(lit_null()),
     }))
 }
@@ -686,18 +676,7 @@ fn lower_list_comprehension(
     );
     Ok(Box::new(ast::Expr::Case {
         base: None,
-        when_then_pairs: vec![(
-            bin(
-                fn_call("json_valid", vec![list_expr.clone()]),
-                ast::Operator::And,
-                bin(
-                    fn_call("json_type", vec![list_expr]),
-                    ast::Operator::Equals,
-                    lit_text("array"),
-                ),
-            ),
-            subquery(sel),
-        )],
+        when_then_pairs: vec![(is_json_array_expr(list_expr), subquery(sel))],
         else_expr: Some(lit_null()),
     }))
 }
@@ -1000,18 +979,7 @@ fn lower_binary(
             );
             Ok(Box::new(ast::Expr::Case {
                 base: None,
-                when_then_pairs: vec![(
-                    bin(
-                        fn_call("json_valid", vec![r.clone()]),
-                        ast::Operator::And,
-                        bin(
-                            fn_call("json_type", vec![r]),
-                            ast::Operator::Equals,
-                            lit_text("array"),
-                        ),
-                    ),
-                    exists(sub),
-                )],
+                when_then_pairs: vec![(is_json_array_expr(r), exists(sub))],
                 else_expr: Some(lit_null()),
             }))
         }
@@ -1384,15 +1352,7 @@ fn lower_function(
             Ok(Box::new(ast::Expr::Case {
                 base: None,
                 when_then_pairs: vec![(
-                    bin(
-                        fn_call("json_valid", vec![arg.clone()]),
-                        ast::Operator::And,
-                        bin(
-                            fn_call("json_type", vec![arg.clone()]),
-                            ast::Operator::Equals,
-                            lit_text("array"),
-                        ),
-                    ),
+                    is_json_array_expr(arg.clone()),
                     fn_call("json_array_length", vec![arg.clone()]),
                 )],
                 else_expr: Some(fn_call("length", vec![arg])),
@@ -1656,18 +1616,7 @@ fn lower_quantifier(
     };
     Ok(Box::new(ast::Expr::Case {
         base: None,
-        when_then_pairs: vec![(
-            bin(
-                fn_call("json_valid", vec![list_expr.clone()]),
-                ast::Operator::And,
-                bin(
-                    fn_call("json_type", vec![list_expr]),
-                    ast::Operator::Equals,
-                    lit_text("array"),
-                ),
-            ),
-            result,
-        )],
+        when_then_pairs: vec![(is_json_array_expr(list_expr), result)],
         else_expr: Some(lit_null()),
     }))
 }
@@ -1701,20 +1650,23 @@ fn restore_var(scope: &mut ExprScope<'_>, var: &str, prev: Option<VarBinding>) {
 fn safe_json_array_expr(expr: Box<ast::Expr>) -> Box<ast::Expr> {
     Box::new(ast::Expr::Case {
         base: None,
-        when_then_pairs: vec![(
-            bin(
-                fn_call("json_valid", vec![expr.clone()]),
-                ast::Operator::And,
-                bin(
-                    fn_call("json_type", vec![expr.clone()]),
-                    ast::Operator::Equals,
-                    lit_text("array"),
-                ),
-            ),
-            expr,
-        )],
+        when_then_pairs: vec![(is_json_array_expr(expr.clone()), expr)],
         else_expr: Some(lit_text("[]")),
     })
+}
+
+/// Checks whether `expr` is a valid JSON text (flag 1) or JSONB blob (flag 8)
+/// representing a JSON array.
+fn is_json_array_expr(expr: Box<ast::Expr>) -> Box<ast::Expr> {
+    bin(
+        fn_call("json_valid", vec![expr.clone(), lit_int(9)]),
+        ast::Operator::And,
+        bin(
+            fn_call("json_type", vec![expr]),
+            ast::Operator::Equals,
+            lit_text("array"),
+        ),
+    )
 }
 
 fn validate_boolean_operand(expr: &Expression) -> Result<()> {
