@@ -41,7 +41,8 @@ fn rejects_invalid_string_escapes() {
 /// `^` is right-associative in Cypher and mathematics:
 /// `2^3^2 = 2^(3^2) = 512`, not `(2^3)^2 = 64`.
 #[test]
-fn power_operator_is_right_associative() {
+fn power_operator_is_left_associative() {
+    // Per openCypher 9 TCK (`Precedence2.feature`): `2 ^ 3 ^ 2` parses as `(2 ^ 3) ^ 2`.
     let query = parse("RETURN 2^3^2 AS v").expect("query should parse");
     let Clause::Return(clause) = &query.clauses[0].value else {
         panic!("expected RETURN")
@@ -59,14 +60,14 @@ fn power_operator_is_right_associative() {
     };
     assert!(matches!(
         left.value,
-        Expression::Literal(Literal::Integer(2))
-    ));
-    assert!(matches!(
-        right.value,
         Expression::Binary {
             operator: BinaryOperator::Power,
             ..
         }
+    ));
+    assert!(matches!(
+        right.value,
+        Expression::Literal(Literal::Integer(2))
     ));
 }
 

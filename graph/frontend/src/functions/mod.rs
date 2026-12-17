@@ -8,6 +8,7 @@
 mod attach_ext;
 mod cypher_ops;
 mod native;
+mod stats;
 mod temporal;
 
 use turso_ast::FunctionId;
@@ -61,8 +62,16 @@ pub(crate) const FUNC_CYPHER_CAST: FunctionId = FunctionId(29);
 pub(crate) const FUNC_CYPHER_COMPARE: FunctionId = FunctionId(30);
 pub(crate) const FUNC_CYPHER_REGEX_MATCH: FunctionId = FunctionId(31);
 pub(crate) const FUNC_CYPHER_SORT_KEY: FunctionId = FunctionId(32);
+pub(crate) const FUNC_CYPHER_PERCENTILE_CONT: FunctionId = FunctionId(33);
+pub(crate) const FUNC_CYPHER_PERCENTILE_DISC: FunctionId = FunctionId(34);
+pub(crate) const FUNC_CYPHER_STDEV: FunctionId = FunctionId(35);
+pub(crate) const FUNC_CYPHER_MIN_MAX: FunctionId = FunctionId(36);
+pub(crate) const FUNC_CYPHER_COT: FunctionId = FunctionId(37);
+pub(crate) const FUNC_CYPHER_STR_PRED: FunctionId = FunctionId(38);
+pub(crate) const FUNC_CYPHER_IN: FunctionId = FunctionId(39);
+pub(crate) const FUNC_CYPHER_SPECIAL_FLOAT: FunctionId = FunctionId(40);
 
-pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 32] = [
+pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 40] = [
     CypherFuncSpec {
         id: FUNC_DURATION_MAKE,
         name: "duration_make",
@@ -319,6 +328,70 @@ pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 32] = [
         strict: false,
         leakproof: false,
     },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_PERCENTILE_CONT,
+        name: "cypher_percentile_cont",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_PERCENTILE_DISC,
+        name: "cypher_percentile_disc",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_STDEV,
+        name: "cypher_stdev",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_MIN_MAX,
+        name: "cypher_min_max",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_COT,
+        name: "cypher_cot",
+        arity: FunctionArity::Exact(1),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_STR_PRED,
+        name: "cypher_str_pred",
+        arity: FunctionArity::Exact(3),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_IN,
+        name: "cypher_in",
+        arity: FunctionArity::Exact(2),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_SPECIAL_FLOAT,
+        name: "cypher_special_float",
+        arity: FunctionArity::Exact(1),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
 ];
 
 pub(crate) fn spec_by_id(id: FunctionId) -> Option<&'static CypherFuncSpec> {
@@ -360,6 +433,14 @@ pub(crate) fn eval_function(id: FunctionId, args: &[Value]) -> Result<Value> {
         FUNC_CYPHER_COMPARE => cypher_ops::cypher_compare(args),
         FUNC_CYPHER_REGEX_MATCH => cypher_ops::cypher_regex_match(args),
         FUNC_CYPHER_SORT_KEY => cypher_ops::cypher_sort_key(args),
+        FUNC_CYPHER_PERCENTILE_CONT => stats::cypher_percentile_cont(args),
+        FUNC_CYPHER_PERCENTILE_DISC => stats::cypher_percentile_disc(args),
+        FUNC_CYPHER_STDEV => stats::cypher_stdev(args),
+        FUNC_CYPHER_MIN_MAX => stats::cypher_min_max(args),
+        FUNC_CYPHER_COT => stats::cypher_cot(args),
+        FUNC_CYPHER_STR_PRED => stats::cypher_str_pred(args),
+        FUNC_CYPHER_IN => stats::cypher_in(args),
+        FUNC_CYPHER_SPECIAL_FLOAT => stats::cypher_special_float(args),
         other => Err(crate::error::cypher_limbo_error(
             crate::error::STATUS_INTERNAL_ERROR,
             format!("unknown graph function id {}", other.0),

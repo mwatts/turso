@@ -13,7 +13,7 @@ use turso_graph_cypher::{
 };
 
 use crate::error::{Error, Result};
-use crate::functions::FUNC_CYPHER_PROP_GET;
+use crate::functions::{FUNC_CYPHER_PROP_GET, FUNC_CYPHER_SPECIAL_FLOAT};
 use crate::lower::ast_builder::{
     bin, fn_call, id, is_not_null, is_null, json_path_literal, lit_bool, lit_int, lit_null,
     lit_real, lit_text, param_named, qual, unary,
@@ -402,7 +402,16 @@ pub(crate) fn contains_aggregate(expr: &Expression) -> bool {
             let lc = name.value.to_ascii_lowercase();
             matches!(
                 lc.as_str(),
-                "count" | "sum" | "avg" | "min" | "max" | "collect" | "stdev" | "stdevp"
+                "count"
+                    | "sum"
+                    | "avg"
+                    | "min"
+                    | "max"
+                    | "collect"
+                    | "stdev"
+                    | "stdevp"
+                    | "percentilecont"
+                    | "percentiledisc"
             ) || arguments.iter().any(|a| contains_aggregate(&a.value))
         }
         Expression::Binary { left, right, .. } => {
@@ -520,7 +529,23 @@ pub(super) fn lower_variable(var: &str, scope: &ExprScope<'_>) -> Result<Box<ast
             })
         }
         Some(VarBinding::Scalar { expr }) => Ok(expr.clone()),
-        None => Ok(id(var)),
+        None => {
+            if var.eq_ignore_ascii_case("nan") {
+                Ok(scope.cypher_call(
+                    FUNC_CYPHER_SPECIAL_FLOAT,
+                    "cypher_special_float",
+                    vec![lit_text("nan")],
+                ))
+            } else if var.eq_ignore_ascii_case("inf") || var.eq_ignore_ascii_case("infinity") {
+                Ok(scope.cypher_call(
+                    FUNC_CYPHER_SPECIAL_FLOAT,
+                    "cypher_special_float",
+                    vec![lit_text("inf")],
+                ))
+            } else {
+                Ok(id(var))
+            }
+        }
     }
 }
 

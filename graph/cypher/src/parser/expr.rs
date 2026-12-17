@@ -23,8 +23,8 @@ pub(super) fn walk_expression(pair: Pair<'_, Rule>) -> Result<Spanned<Expression
         | Rule::and_expression
         | Rule::additive_expression
         | Rule::multiplicative_expression
+        | Rule::power_expression
         | Rule::json_expression => walk_binary(pair)?,
-        Rule::power_expression => walk_binary_right(pair)?,
         Rule::unary_expression | Rule::json_rhs => walk_unary(pair)?,
         Rule::comparison_expression => walk_comparison(pair)?,
         Rule::not_expression => walk_not(pair)?,
@@ -88,43 +88,6 @@ fn walk_binary(pair: Pair<'_, Rule>) -> Result<Expression, ParseError> {
         );
     }
     Ok(left.value)
-}
-
-/// Exponentiation is right-associative: `2^3^2` is `2^(3^2)`, unlike the
-/// left fold used for the other arithmetic chains.
-fn walk_binary_right(pair: Pair<'_, Rule>) -> Result<Expression, ParseError> {
-    let span = pair_span(&pair);
-    let mut inner = pair.into_inner();
-    let first = inner
-        .next()
-        .ok_or_else(|| ParseError::at(span, "expression has no operand"))?;
-    let mut operands = vec![walk_expression(first)?];
-    let mut operators = Vec::new();
-    while let Some(operator) = inner.next() {
-        let right = inner
-            .next()
-            .ok_or_else(|| ParseError::at(span, "operator has no right operand"))?;
-        operators.push(binary_operator(&operator)?);
-        operands.push(walk_expression(right)?);
-    }
-    let mut result = operands
-        .pop()
-        .ok_or_else(|| ParseError::at(span, "expression has no operand"))?;
-    while let Some(operator) = operators.pop() {
-        let left = operands
-            .pop()
-            .ok_or_else(|| ParseError::at(span, "operator has no left operand"))?;
-        let combined_span = Span::new(left.span.start, result.span.end);
-        result = Spanned::new(
-            Expression::Binary {
-                left: Box::new(left),
-                operator,
-                right: Box::new(result),
-            },
-            combined_span,
-        );
-    }
-    Ok(result.value)
 }
 
 /// Comparison chains are pairwise conjunctions in Cypher:

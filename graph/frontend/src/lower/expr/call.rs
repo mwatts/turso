@@ -5,17 +5,22 @@ use turso_graph_cypher::{Expression, Spanned};
 
 use crate::error::{Error, Result};
 use crate::functions::{
-    FUNC_CYPHER_CAST, FUNC_CYPHER_CAST_LIST, FUNC_CYPHER_IS_EMPTY, FUNC_CYPHER_RANGE,
-    FUNC_CYPHER_REVERSE, FUNC_DATETIME_ADD_DURATION, FUNC_DATETIME_SUB_DURATION,
-    FUNC_DURATION_BETWEEN, FUNC_DURATION_MAKE, FUNC_DURATION_PARSE, FUNC_SPLIT, FUNC_TEMPORAL_MAKE,
+    FUNC_CYPHER_CAST, FUNC_CYPHER_CAST_LIST, FUNC_CYPHER_COT, FUNC_CYPHER_IS_EMPTY,
+    FUNC_CYPHER_MIN_MAX, FUNC_CYPHER_PERCENTILE_CONT, FUNC_CYPHER_PERCENTILE_DISC,
+    FUNC_CYPHER_RAISE, FUNC_CYPHER_RANGE, FUNC_CYPHER_REVERSE, FUNC_CYPHER_STDEV,
+    FUNC_DATETIME_ADD_DURATION, FUNC_DATETIME_SUB_DURATION, FUNC_DURATION_BETWEEN,
+    FUNC_DURATION_MAKE, FUNC_DURATION_PARSE, FUNC_SPLIT, FUNC_TEMPORAL_GET, FUNC_TEMPORAL_MAKE,
     FUNC_TEMPORAL_NOW, FUNC_TEMPORAL_PARSE, FUNC_TEMPORAL_TRUNCATE,
 };
 use crate::lower::ast_builder::{
     bin, fn_call, fn_call_star, fn_call_with_distinct, is_not_null, is_null, lit_int, lit_null,
     lit_real, lit_text, one_select, qual, result_col, select_from_one, subquery, table_call,
+    table_ref,
 };
 
-use super::{is_json_array_expr, lower_args, lower_expr, ExprScope, VarBinding};
+use super::{
+    is_definitely_numeric, is_json_array_expr, lower_args, lower_expr, ExprScope, VarBinding,
+};
 
 pub(crate) fn lower_function(
     fn_name: &str,
@@ -35,10 +40,39 @@ pub(crate) fn lower_function(
                 .ok_or_else(|| Error::catalog("id() requires 1 argument"))?;
             lower_expr(&arg.value, scope)
         }
+        "elementid" => {
+            let arg = arguments
+                .first()
+                .ok_or_else(|| Error::catalog("elementId() requires 1 argument"))?;
+            let id_expr = lower_expr(&arg.value, scope)?;
+            Ok(Box::new(ast::Expr::Cast {
+                expr: id_expr,
+                type_name: Some(ast::Type {
+                    name: "TEXT".to_owned(),
+                    size: None,
+                    array_dimensions: 0,
+                }),
+            }))
+        }
         "labels" => {
             let arg = arguments
                 .first()
                 .ok_or_else(|| Error::catalog("labels() requires 1 argument"))?;
+            if matches!(
+                arg.value,
+                Expression::Literal(turso_graph_cypher::Literal::Null)
+            ) {
+                return Ok(lit_null());
+            }
+            if matches!(
+                arg.value,
+                Expression::Literal(_) | Expression::List(_) | Expression::Map(_)
+            ) {
+                return Err(Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    "InvalidArgumentType: labels() requires a node",
+                ));
+            }
             if let Expression::Variable(var) = &arg.value {
                 match scope.vars.get(var) {
                     Some(VarBinding::OwnedNode {
@@ -46,10 +80,71 @@ pub(crate) fn lower_function(
                     }) => {
                         return Ok(fn_call("json", vec![qual(alias, labels_col)]));
                     }
-                    Some(VarBinding::AdoptedNode { source_name, .. }) => {
-                        return Ok(fn_call("json_array", vec![lit_text(source_name)]));
+                    Some(VarBinding::AdoptedNode {
+                        alias,
+                        id_col,
+                        source_name,
+                    }) => {
+                        return Ok(Box::new(ast::Expr::Case {
+                            base: None,
+                            when_then_pairs: vec![(is_null(qual(alias, id_col)), lit_null())],
+                            else_expr: Some(fn_call("json_array", vec![lit_text(source_name)])),
+                        }));
+                    }
+                    Some(
+                        VarBinding::OwnedEdge { .. }
+                        | VarBinding::AdoptedEdge { .. }
+                        | VarBinding::Path { .. },
+                    ) => {
+                        return Err(Error::cypher(
+                            crate::error::STATUS_SYNTAX_ERROR,
+                            "InvalidArgumentType: labels() requires a node",
+                        ));
                     }
                     _ => {}
+                }
+            }
+            if let Some(graph) = scope.graph {
+                if graph.owned {
+                    let nodes_tbl = graph.owned_nodes_table();
+                    let target = lower_expr(&arg.value, scope)?;
+                    let alias = scope.fresh_alias("ln");
+                    let sel = select_from_one(
+                        None,
+                        one_select(
+                            false,
+                            vec![result_col(
+                                fn_call("json", vec![qual(&alias, "labels")]),
+                                None,
+                            )],
+                            Some(ast::FromClause {
+                                select: table_ref(&nodes_tbl, Some(&alias)),
+                                joins: Vec::new(),
+                            }),
+                            Some(bin(
+                                bin(qual(&alias, "id"), ast::Operator::Equals, target.clone()),
+                                ast::Operator::And,
+                                bin(
+                                    fn_call("typeof", vec![target.clone()]),
+                                    ast::Operator::Equals,
+                                    lit_text("integer"),
+                                ),
+                            )),
+                            None,
+                        ),
+                        Vec::new(),
+                        None,
+                    );
+                    let raise_expr = scope.cypher_call(
+                        FUNC_CYPHER_RAISE,
+                        "cypher_raise",
+                        vec![lit_text("InvalidArgumentValue: labels() requires a node")],
+                    );
+                    return Ok(Box::new(ast::Expr::Case {
+                        base: None,
+                        when_then_pairs: vec![(is_null(target), lit_null())],
+                        else_expr: Some(fn_call("coalesce", vec![subquery(sel), raise_expr])),
+                    }));
                 }
             }
             Err(Error::not_supported(
@@ -60,6 +155,21 @@ pub(crate) fn lower_function(
             let arg = arguments
                 .first()
                 .ok_or_else(|| Error::catalog("type() requires 1 argument"))?;
+            if matches!(
+                arg.value,
+                Expression::Literal(turso_graph_cypher::Literal::Null)
+            ) {
+                return Ok(lit_null());
+            }
+            if matches!(
+                arg.value,
+                Expression::Literal(_) | Expression::List(_) | Expression::Map(_)
+            ) {
+                return Err(Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    "InvalidArgumentType: type() requires a relationship",
+                ));
+            }
             if let Expression::Variable(var) = &arg.value {
                 match scope.vars.get(var) {
                     Some(VarBinding::OwnedEdge {
@@ -67,10 +177,71 @@ pub(crate) fn lower_function(
                     }) => {
                         return Ok(qual(alias, type_col));
                     }
-                    Some(VarBinding::AdoptedEdge { source_name, .. }) => {
-                        return Ok(lit_text(source_name));
+                    Some(VarBinding::AdoptedEdge {
+                        alias,
+                        id_col,
+                        source_name,
+                        ..
+                    }) => {
+                        return Ok(Box::new(ast::Expr::Case {
+                            base: None,
+                            when_then_pairs: vec![(is_null(qual(alias, id_col)), lit_null())],
+                            else_expr: Some(lit_text(source_name)),
+                        }));
+                    }
+                    Some(
+                        VarBinding::OwnedNode { .. }
+                        | VarBinding::AdoptedNode { .. }
+                        | VarBinding::Path { .. },
+                    ) => {
+                        return Err(Error::cypher(
+                            crate::error::STATUS_SYNTAX_ERROR,
+                            "InvalidArgumentType: type() requires a relationship",
+                        ));
                     }
                     _ => {}
+                }
+            }
+            if let Some(graph) = scope.graph {
+                if graph.owned {
+                    let edges_tbl = graph.owned_edges_table();
+                    let target = lower_expr(&arg.value, scope)?;
+                    let alias = scope.fresh_alias("le");
+                    let sel = select_from_one(
+                        None,
+                        one_select(
+                            false,
+                            vec![result_col(qual(&alias, "type"), None)],
+                            Some(ast::FromClause {
+                                select: table_ref(&edges_tbl, Some(&alias)),
+                                joins: Vec::new(),
+                            }),
+                            Some(bin(
+                                bin(qual(&alias, "id"), ast::Operator::Equals, target.clone()),
+                                ast::Operator::And,
+                                bin(
+                                    fn_call("typeof", vec![target.clone()]),
+                                    ast::Operator::Equals,
+                                    lit_text("integer"),
+                                ),
+                            )),
+                            None,
+                        ),
+                        Vec::new(),
+                        None,
+                    );
+                    let raise_expr = scope.cypher_call(
+                        FUNC_CYPHER_RAISE,
+                        "cypher_raise",
+                        vec![lit_text(
+                            "InvalidArgumentValue: type() requires a relationship",
+                        )],
+                    );
+                    return Ok(Box::new(ast::Expr::Case {
+                        base: None,
+                        when_then_pairs: vec![(is_null(target), lit_null())],
+                        else_expr: Some(fn_call("coalesce", vec![subquery(sel), raise_expr])),
+                    }));
                 }
             }
             Err(Error::not_supported(
@@ -255,7 +426,118 @@ pub(crate) fn lower_function(
         "rtrim" => Ok(fn_call("rtrim", lower_args(arguments, scope)?)),
         "trim" => Ok(fn_call("trim", lower_args(arguments, scope)?)),
         "replace" => Ok(fn_call("replace", lower_args(arguments, scope)?)),
-        "coalesce" => Ok(fn_call("coalesce", lower_args(arguments, scope)?)),
+        "coalesce" => {
+            let args = lower_args(arguments, scope)?;
+            if args.is_empty() {
+                return Err(Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    "coalesce() requires at least 1 argument",
+                ));
+            }
+            if args.len() == 1 {
+                Ok(args.into_iter().next().expect("len == 1"))
+            } else {
+                Ok(fn_call("coalesce", args))
+            }
+        }
+        "log" => Ok(fn_call("ln", lower_args(arguments, scope)?)),
+        "cot" => {
+            let args = lower_args(arguments, scope)?;
+            Ok(scope.cypher_call(FUNC_CYPHER_COT, "cypher_cot", args))
+        }
+        "now" => Ok(scope.cypher_call(
+            FUNC_TEMPORAL_NOW,
+            "temporal_now",
+            vec![lit_text("datetime")],
+        )),
+        "year" | "month" | "day" => {
+            let args = lower_args(arguments, scope)?;
+            let val = args
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::catalog(format!("{lc}() requires 1 argument")))?;
+            Ok(scope.cypher_call(FUNC_TEMPORAL_GET, "temporal_get", vec![val, lit_text(&lc)]))
+        }
+        "percentilecont" | "percentiledisc" => {
+            if arguments.len() != 2 {
+                return Err(Error::cypher(
+                    crate::error::STATUS_SYNTAX_ERROR,
+                    format!("{fn_name}() requires 2 arguments"),
+                ));
+            }
+            let val = lower_expr(&arguments[0].value, scope)?;
+            let pct = lower_expr(&arguments[1].value, scope)?;
+            let agg = Box::new(ast::Expr::FunctionCall {
+                name: crate::lower::ast_builder::name("json_group_array"),
+                distinctness: distinct.then_some(ast::Distinctness::Distinct),
+                args: vec![val.clone()],
+                order_by: Vec::new(),
+                within_group: Vec::new(),
+                filter_over: ast::FunctionTail {
+                    filter_clause: Some(is_not_null(val)),
+                    over_clause: None,
+                },
+                schema_expr: ast::SchemaExprCall(None),
+            });
+            if lc == "percentilecont" {
+                Ok(scope.cypher_call(
+                    FUNC_CYPHER_PERCENTILE_CONT,
+                    "cypher_percentile_cont",
+                    vec![agg, pct],
+                ))
+            } else {
+                Ok(scope.cypher_call(
+                    FUNC_CYPHER_PERCENTILE_DISC,
+                    "cypher_percentile_disc",
+                    vec![agg, pct],
+                ))
+            }
+        }
+        "stdev" | "stdevp" => {
+            let arg = arguments
+                .first()
+                .ok_or_else(|| Error::catalog(format!("{fn_name}() requires 1 argument")))?;
+            let val = lower_expr(&arg.value, scope)?;
+            let agg = Box::new(ast::Expr::FunctionCall {
+                name: crate::lower::ast_builder::name("json_group_array"),
+                distinctness: distinct.then_some(ast::Distinctness::Distinct),
+                args: vec![val.clone()],
+                order_by: Vec::new(),
+                within_group: Vec::new(),
+                filter_over: ast::FunctionTail {
+                    filter_clause: Some(is_not_null(val)),
+                    over_clause: None,
+                },
+                schema_expr: ast::SchemaExprCall(None),
+            });
+            let is_sample = i64::from(lc == "stdev");
+            Ok(scope.cypher_call(
+                FUNC_CYPHER_STDEV,
+                "cypher_stdev",
+                vec![agg, lit_int(is_sample)],
+            ))
+        }
+        "min" | "max" if arguments.len() == 1 && !is_definitely_numeric(&arguments[0].value) => {
+            let val = lower_expr(&arguments[0].value, scope)?;
+            let agg = Box::new(ast::Expr::FunctionCall {
+                name: crate::lower::ast_builder::name("json_group_array"),
+                distinctness: distinct.then_some(ast::Distinctness::Distinct),
+                args: vec![val.clone()],
+                order_by: Vec::new(),
+                within_group: Vec::new(),
+                filter_over: ast::FunctionTail {
+                    filter_clause: Some(is_not_null(val)),
+                    over_clause: None,
+                },
+                schema_expr: ast::SchemaExprCall(None),
+            });
+            let is_max = i64::from(lc == "max");
+            Ok(scope.cypher_call(
+                FUNC_CYPHER_MIN_MAX,
+                "cypher_min_max",
+                vec![agg, lit_int(is_max)],
+            ))
+        }
         "left" => {
             let args = lower_args(arguments, scope)?;
             if args.len() != 2 {

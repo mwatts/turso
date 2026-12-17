@@ -27,6 +27,11 @@ pub(super) fn cypher_equals(args: &[Value]) -> Result<Value> {
     if matches!(left, Value::Null) || matches!(right, Value::Null) {
         return Ok(Value::Null);
     }
+    if matches!(left, Value::Numeric(Numeric::Float(f)) if f64::from(*f).is_nan())
+        || matches!(right, Value::Numeric(Numeric::Float(f)) if f64::from(*f).is_nan())
+    {
+        return Ok(Value::from_i64(0));
+    }
     let left_json = to_comparison_json(left);
     let right_json = to_comparison_json(right);
     match deep_equal(&left_json, &right_json) {
@@ -456,7 +461,7 @@ fn format_scalar(value: &Value) -> String {
     }
 }
 
-fn parse_json_container(text: &str) -> Option<JsonValue> {
+pub(super) fn parse_json_container(text: &str) -> Option<JsonValue> {
     let trimmed = text.trim();
     if !(trimmed.starts_with('[') || trimmed.starts_with('{')) {
         return None;
@@ -464,7 +469,7 @@ fn parse_json_container(text: &str) -> Option<JsonValue> {
     serde_json::from_str(trimmed).ok()
 }
 
-fn to_comparison_json(value: &Value) -> JsonValue {
+pub(super) fn to_comparison_json(value: &Value) -> JsonValue {
     match value {
         Value::Null => JsonValue::Null,
         Value::Numeric(Numeric::Integer(v)) => JsonValue::from(*v),
@@ -477,7 +482,7 @@ fn to_comparison_json(value: &Value) -> JsonValue {
     }
 }
 
-fn deep_equal(left: &JsonValue, right: &JsonValue) -> Option<bool> {
+pub(super) fn deep_equal(left: &JsonValue, right: &JsonValue) -> Option<bool> {
     match (left, right) {
         (JsonValue::Null, _) | (_, JsonValue::Null) => None,
         (JsonValue::Bool(a), JsonValue::Bool(b)) => Some(a == b),
@@ -1002,7 +1007,7 @@ fn json_contains(lhs: &JsonValue, rhs: &JsonValue) -> bool {
     }
 }
 
-fn json_value_to_turso(v: &JsonValue) -> Value {
+pub(super) fn json_value_to_turso(v: &JsonValue) -> Value {
     match v {
         JsonValue::Null => Value::Null,
         JsonValue::Bool(b) => Value::from_i64(i64::from(*b)),
@@ -1107,7 +1112,7 @@ fn encode_text_or_json_sort_key(raw: &str, out: &mut Vec<u8>) {
     encode_escaped_bytes(raw.as_bytes(), out);
 }
 
-fn encode_json_sort_key(json: &JsonValue, out: &mut Vec<u8>) {
+pub(super) fn encode_json_sort_key(json: &JsonValue, out: &mut Vec<u8>) {
     match json {
         JsonValue::Null => out.push(0xFF),
         JsonValue::Bool(b) => {

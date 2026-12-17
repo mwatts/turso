@@ -6,16 +6,17 @@ use turso_graph_cypher::{BinaryOperator, Expression, Spanned};
 use crate::error::{Error, Result};
 use crate::functions::{
     FUNC_CYPHER_ADD, FUNC_CYPHER_COMPARE, FUNC_CYPHER_CONCAT, FUNC_CYPHER_DIV, FUNC_CYPHER_EQUALS,
-    FUNC_CYPHER_JSON_OP, FUNC_CYPHER_REGEX_MATCH, FUNC_CYPHER_SUB,
+    FUNC_CYPHER_IN, FUNC_CYPHER_JSON_OP, FUNC_CYPHER_REGEX_MATCH, FUNC_CYPHER_STR_PRED,
+    FUNC_CYPHER_SUB,
 };
 use crate::lower::ast_builder::{
-    and_all, bin, exists, fn_call, lit_bool, lit_int, lit_null, lit_text, one_select, qual,
-    result_col, select_from_one, table_call, table_ref, unary,
+    and_all, bin, exists, fn_call, is_null, lit_bool, lit_int, lit_null, lit_text, one_select,
+    qual, result_col, select_from_one, table_ref, unary,
 };
 
 use super::{
-    is_container_expr, is_definitely_numeric, is_json_array_expr, lower_expr, lower_json_operand,
-    safe_json_array_expr, validate_boolean_operand, ExprScope, VarBinding,
+    is_container_expr, is_definitely_numeric, lower_expr, lower_json_operand,
+    validate_boolean_operand, ExprScope, VarBinding,
 };
 
 pub(super) fn lower_binary(
@@ -57,7 +58,11 @@ pub(super) fn lower_binary(
         BinaryOperator::Equal => {
             let l = lower_expr(left, scope)?;
             let r = lower_expr(right, scope)?;
-            if is_container_expr(left) || is_container_expr(right) {
+            if is_container_expr(left)
+                || is_container_expr(right)
+                || may_yield_nan(left)
+                || may_yield_nan(right)
+            {
                 Ok(scope.cypher_call(FUNC_CYPHER_EQUALS, "cypher_equals", vec![l, r]))
             } else {
                 Ok(bin(l, ast::Operator::Equals, r))
@@ -66,7 +71,11 @@ pub(super) fn lower_binary(
         BinaryOperator::NotEqual => {
             let l = lower_expr(left, scope)?;
             let r = lower_expr(right, scope)?;
-            if is_container_expr(left) || is_container_expr(right) {
+            if is_container_expr(left)
+                || is_container_expr(right)
+                || may_yield_nan(left)
+                || may_yield_nan(right)
+            {
                 Ok(unary(
                     ast::UnaryOperator::Not,
                     scope.cypher_call(FUNC_CYPHER_EQUALS, "cypher_equals", vec![l, r]),
@@ -150,38 +159,28 @@ pub(super) fn lower_binary(
         BinaryOperator::StartsWith => {
             let l = lower_expr(left, scope)?;
             let r = lower_expr(right, scope)?;
-            Ok(bin(
-                fn_call(
-                    "substr",
-                    vec![l, lit_int(1), fn_call("length", vec![r.clone()])],
-                ),
-                ast::Operator::Equals,
-                r,
+            Ok(scope.cypher_call(
+                FUNC_CYPHER_STR_PRED,
+                "cypher_str_pred",
+                vec![lit_text("starts_with"), l, r],
             ))
         }
         BinaryOperator::EndsWith => {
             let l = lower_expr(left, scope)?;
             let r = lower_expr(right, scope)?;
-            let len_l = fn_call("length", vec![l.clone()]);
-            let len_r = fn_call("length", vec![r.clone()]);
-            let start = bin(
-                bin(len_l, ast::Operator::Subtract, len_r),
-                ast::Operator::Add,
-                lit_int(1),
-            );
-            Ok(bin(
-                fn_call("substr", vec![l, start]),
-                ast::Operator::Equals,
-                r,
+            Ok(scope.cypher_call(
+                FUNC_CYPHER_STR_PRED,
+                "cypher_str_pred",
+                vec![lit_text("ends_with"), l, r],
             ))
         }
         BinaryOperator::Contains => {
             let l = lower_expr(left, scope)?;
             let r = lower_expr(right, scope)?;
-            Ok(bin(
-                fn_call("instr", vec![l, r]),
-                ast::Operator::Greater,
-                lit_int(0),
+            Ok(scope.cypher_call(
+                FUNC_CYPHER_STR_PRED,
+                "cypher_str_pred",
+                vec![lit_text("contains"), l, r],
             ))
         }
         BinaryOperator::RegexMatch => {
@@ -191,40 +190,8 @@ pub(super) fn lower_binary(
         }
         BinaryOperator::In => {
             let l = lower_expr(left, scope)?;
-            if let Expression::List(items) = right {
-                let mut rhs = Vec::with_capacity(items.len());
-                for item in items {
-                    rhs.push(lower_expr(&item.value, scope)?);
-                }
-                return Ok(Box::new(ast::Expr::InList {
-                    lhs: l,
-                    not: false,
-                    rhs,
-                }));
-            }
             let r = lower_expr(right, scope)?;
-            let safe_r = safe_json_array_expr(r.clone());
-            let in_alias = scope.fresh_alias("in");
-            let sub = select_from_one(
-                None,
-                one_select(
-                    false,
-                    vec![result_col(lit_int(1), None)],
-                    Some(ast::FromClause {
-                        select: table_call("json_each", vec![safe_r], Some(&in_alias)),
-                        joins: Vec::new(),
-                    }),
-                    Some(bin(qual(&in_alias, "value"), ast::Operator::Equals, l)),
-                    None,
-                ),
-                Vec::new(),
-                None,
-            );
-            Ok(Box::new(ast::Expr::Case {
-                base: None,
-                when_then_pairs: vec![(is_json_array_expr(r), exists(sub))],
-                else_expr: Some(lit_null()),
-            }))
+            Ok(scope.cypher_call(FUNC_CYPHER_IN, "cypher_in", vec![l, r]))
         }
         BinaryOperator::JsonGet
         | BinaryOperator::JsonGetText
@@ -309,13 +276,55 @@ pub(super) fn lower_has_labels(
                     );
                     checks.push(exists(sub));
                 }
-                return Ok(and_all(checks).unwrap_or_else(|| lit_bool(true)));
+                let check = and_all(checks).unwrap_or_else(|| lit_bool(true));
+                return Ok(Box::new(ast::Expr::Case {
+                    base: None,
+                    when_then_pairs: vec![(is_null(qual(&alias, &id_col)), lit_null())],
+                    else_expr: Some(check),
+                }));
             }
-            Some(VarBinding::AdoptedNode { source_name, .. }) => {
+            Some(VarBinding::OwnedEdge {
+                alias,
+                id_col,
+                type_col,
+                ..
+            }) => {
+                let checks: Vec<Box<ast::Expr>> = labels
+                    .iter()
+                    .map(|lbl| {
+                        bin(
+                            qual(&alias, &type_col),
+                            ast::Operator::Equals,
+                            lit_text(&lbl.value),
+                        )
+                    })
+                    .collect();
+                let check = and_all(checks).unwrap_or_else(|| lit_bool(true));
+                return Ok(Box::new(ast::Expr::Case {
+                    base: None,
+                    when_then_pairs: vec![(is_null(qual(&alias, &id_col)), lit_null())],
+                    else_expr: Some(check),
+                }));
+            }
+            Some(VarBinding::AdoptedNode {
+                alias,
+                id_col,
+                source_name,
+            })
+            | Some(VarBinding::AdoptedEdge {
+                alias,
+                id_col,
+                source_name,
+                ..
+            }) => {
                 let matches_all = labels
                     .iter()
                     .all(|l| l.value.eq_ignore_ascii_case(&source_name));
-                return Ok(lit_bool(matches_all));
+                return Ok(Box::new(ast::Expr::Case {
+                    base: None,
+                    when_then_pairs: vec![(is_null(qual(&alias, &id_col)), lit_null())],
+                    else_expr: Some(lit_bool(matches_all)),
+                }));
             }
             _ => {}
         }
@@ -323,4 +332,20 @@ pub(super) fn lower_has_labels(
     Err(Error::not_supported(
         "label predicate requires a bound node variable",
     ))
+}
+
+fn may_yield_nan(expr: &Expression) -> bool {
+    match expr {
+        Expression::Binary {
+            operator: BinaryOperator::Divide | BinaryOperator::Modulo | BinaryOperator::Power,
+            ..
+        } => true,
+        Expression::Variable(v) => {
+            v.eq_ignore_ascii_case("nan")
+                || v.eq_ignore_ascii_case("inf")
+                || v.eq_ignore_ascii_case("infinity")
+        }
+        Expression::Unary { operand, .. } => may_yield_nan(&operand.value),
+        _ => false,
+    }
 }
