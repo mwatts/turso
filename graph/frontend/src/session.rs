@@ -1,5 +1,6 @@
 //! `GraphConnection`: unified session handle for `DialectHost` and `AttachHost`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -7,20 +8,24 @@ use turso_ast as ast;
 use turso_core::connection::TransactionState;
 use turso_core::schema::Schema;
 use turso_core::{ConnectOpts, Connection, Database, Numeric, SessionRole, Value};
-use turso_graph_ir::GraphId;
-use turso_graph_runtime::Graph;
+use turso_graph_ir::{GraphId, RelationshipTypeId};
+use turso_graph_runtime::{BuildLimits, Graph};
 
 use crate::catalog::{
     create_owned_graph, drop_graph, infer_graph_from_schema, load_catalog_from_tables,
     register_graph, upsert_extension, GraphRegistration,
 };
+use crate::ddl::execute_graph_ddl;
 use crate::dialect::GRAPH_DIALECT_NAME;
 use crate::error::{Error, Result};
 use crate::functions::register_attach_functions;
 use crate::hooks::{CachedSnapshot, ExpandEstimate, FreshnessStamp, GraphSessionState};
+use crate::lower::mutation::bind_query_params;
 use crate::lower::{compile_explain_query, compile_read_query, is_mutation_query, LowerOptions};
+use crate::params::Parameters;
 use crate::schema_init;
 use crate::schema_state::{schema_state, RegisteredGraph, SchemaState};
+use crate::snapshot::build_csr_snapshot;
 use crate::statement::{DeferredStep, GraphStatement};
 use crate::vtab::register_attach_vtabs;
 
@@ -249,10 +254,31 @@ impl GraphConnection {
         Ok(GraphStatement::from_core(core_stmt, schema, state))
     }
 
+    /// Executes a `CREATE GRAPH ...` DDL statement, creating the backing tables
+    /// and registering the graph in `__turso_internal_g_*`.
+    pub fn execute_graph_ddl(&self, ddl_sql: &str) -> Result<RegisteredGraph> {
+        self.require_persistent_mode("execute_graph_ddl")?;
+        let parsed = turso_graph_cypher::parse_ddl(ddl_sql)?;
+        let graph = execute_graph_ddl(&self.conn, &parsed)?;
+        self.sync_after_catalog_write()?;
+        Ok(graph)
+    }
+
     /// Compiles a read-only Cypher query directly into `turso_ast::Select`
     /// and prepares it via `Connection::prepare_ast_stmt` (zero SQL string
     /// round-trips).
     pub fn prepare_cypher(&self, graph_name: &str, cypher: &str) -> Result<GraphStatement> {
+        self.prepare_cypher_with_params(graph_name, cypher, &Parameters::new())
+    }
+
+    /// Compiles and prepares a read-only parameterized Cypher query with named
+    /// `$param` bindings.
+    pub fn prepare_cypher_with_params(
+        &self,
+        graph_name: &str,
+        cypher: &str,
+        params: &Parameters,
+    ) -> Result<GraphStatement> {
         let query = turso_graph_cypher::parse(cypher)?;
         if is_mutation_query(&query) {
             return Err(Error::catalog(
@@ -263,8 +289,11 @@ impl GraphConnection {
         let graph = state
             .graph_by_name(graph_name)
             .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?;
-        let select = compile_read_query(graph, &query, self.lower_options())?;
-        let core_stmt = self.conn.prepare_ast_stmt(ast::Stmt::Select(select))?;
+        let compiled = compile_read_query(graph, &query, self.lower_options())?;
+        let mut core_stmt = self
+            .conn
+            .prepare_ast_stmt(ast::Stmt::Select(compiled.select))?;
+        bind_query_params(&mut core_stmt, &compiled.param_order, params)?;
         let schema = self.conn.current_schema();
         Ok(GraphStatement::from_core(core_stmt, schema, state))
     }
@@ -272,6 +301,17 @@ impl GraphConnection {
     /// Executes any Cypher read or mutation query against `graph_name` and
     /// collects result rows.
     pub fn execute_cypher(&self, graph_name: &str, cypher: &str) -> Result<Vec<Vec<Value>>> {
+        self.execute_cypher_with_params(graph_name, cypher, &Parameters::new())
+    }
+
+    /// Executes any parameterized Cypher read or mutation query against
+    /// `graph_name` and collects result rows.
+    pub fn execute_cypher_with_params(
+        &self,
+        graph_name: &str,
+        cypher: &str,
+        params: &Parameters,
+    ) -> Result<Vec<Vec<Value>>> {
         let query = turso_graph_cypher::parse(cypher)?;
         let state = self.schema_state()?;
         let graph = state
@@ -283,13 +323,17 @@ impl GraphConnection {
                 &self.conn,
                 &graph,
                 &query,
+                params,
                 self.lower_options(),
             )?;
             self.session.invalidate_snapshots();
             Ok(rows)
         } else {
-            let select = compile_read_query(&graph, &query, self.lower_options())?;
-            let core_stmt = self.conn.prepare_ast_stmt(ast::Stmt::Select(select))?;
+            let compiled = compile_read_query(&graph, &query, self.lower_options())?;
+            let mut core_stmt = self
+                .conn
+                .prepare_ast_stmt(ast::Stmt::Select(compiled.select))?;
+            bind_query_params(&mut core_stmt, &compiled.param_order, params)?;
             let schema = self.conn.current_schema();
             let mut stmt = GraphStatement::from_core(core_stmt, schema, state);
             stmt.run_collect_rows()
@@ -309,11 +353,32 @@ impl GraphConnection {
         let graph = state
             .graph_by_name(graph_name)
             .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?;
-        let cmd = compile_explain_query(graph, &query, self.lower_options(), json_format)?;
-        let core_stmt = self.conn.prepare_translated_cmd(cmd, cypher)?;
+        let (cmd, param_order) =
+            compile_explain_query(graph, &query, self.lower_options(), json_format)?;
+        let mut core_stmt = self.conn.prepare_translated_cmd(cmd, cypher)?;
+        bind_query_params(&mut core_stmt, &param_order, &Parameters::new())?;
         let schema = self.conn.current_schema();
         let mut stmt = GraphStatement::from_core(core_stmt, schema, state);
         stmt.run_collect_rows()
+    }
+
+    /// Builds (and installs into the session cache) a CSR `Graph` snapshot from
+    /// canonical SQLite / owned storage tables for `graph_name`. Returns the
+    /// built snapshot and its relationship-type name -> `RelationshipTypeId`
+    /// map for `graph_expand` and `turso_graph_runtime` traversals.
+    pub fn build_snapshot(
+        &self,
+        graph_name: &str,
+        limits: BuildLimits,
+    ) -> Result<(Arc<Graph>, HashMap<String, RelationshipTypeId>)> {
+        let state = self.schema_state()?;
+        let graph = state
+            .graph_by_name(graph_name)
+            .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?
+            .clone();
+        let (csr, rel_types) = build_csr_snapshot(&self.conn, &graph, limits)?;
+        self.install_snapshot(graph.id, csr.clone())?;
+        Ok((csr, rel_types))
     }
 
     /// Prepares raw SQLite SQL directly against the underlying connection.

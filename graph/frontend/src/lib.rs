@@ -11,15 +11,18 @@
 #![deny(unsafe_code)]
 
 mod catalog;
+mod ddl;
 mod dialect;
 mod error;
 mod functions;
 mod hooks;
 mod lower;
 mod open;
+mod params;
 mod schema_init;
 mod schema_state;
 mod session;
+mod snapshot;
 mod statement;
 mod typing_hook;
 mod vtab;
@@ -35,10 +38,15 @@ pub use error::{
     STATUS_INTERNAL_ERROR, STATUS_SYNTAX_ERROR,
 };
 pub use open::{open_database, open_database_async, open_database_with_io, OpenDatabaseState};
+pub use params::{strip_explain_prefix, Parameters};
+pub use schema_init::{
+    owned_edges_table, owned_labels_table, owned_nodes_table, owned_roles_table,
+};
 pub use schema_state::{
     ExtensionRecord, RegisteredGraph, RegisteredRole, RegisteredSource, SchemaState, SourceKind,
 };
 pub use session::{GraphConnection, GraphHostMode};
+pub use snapshot::{DEFAULT_END_ROLE_ID, DEFAULT_START_ROLE_ID};
 pub use statement::{DeferredStep, GraphStatement};
 pub use typing_hook::TypingMode;
 pub use vtab::{GRAPH_EXPAND_VTAB_NAME, TURSO_GRAPHS_VTAB_NAME};

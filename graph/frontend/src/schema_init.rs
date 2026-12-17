@@ -165,19 +165,19 @@ pub(crate) fn owned_graph_storage_statements(
     statements
 }
 
-pub(crate) fn owned_nodes_table(graph_id: i64) -> String {
+pub fn owned_nodes_table(graph_id: i64) -> String {
     format!("{INTERNAL_PREFIX}n{graph_id}")
 }
 
-pub(crate) fn owned_labels_table(graph_id: i64) -> String {
+pub fn owned_labels_table(graph_id: i64) -> String {
     format!("{INTERNAL_PREFIX}l{graph_id}")
 }
 
-pub(crate) fn owned_edges_table(graph_id: i64) -> String {
+pub fn owned_edges_table(graph_id: i64) -> String {
     format!("{INTERNAL_PREFIX}e{graph_id}")
 }
 
-pub(crate) fn owned_roles_table(graph_id: i64) -> String {
+pub fn owned_roles_table(graph_id: i64) -> String {
     format!("{INTERNAL_PREFIX}r{graph_id}")
 }
 

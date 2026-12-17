@@ -3,39 +3,46 @@
 //! Uses `main`'s planner features natively:
 //! - `LATERAL` joins for `CALL { ... }` subqueries
 //! - Rowid-queued `WITH RECURSIVE` CTEs over covering edge / FK indexes for
-//!   variable-length patterns (`[*min..max]`)
+//!   variable-length patterns (`[*min..max]`), including 0-hop support
 //! - `JOIN json_each(...)` for `UNWIND`
-//! - Sequential CTE chaining for multi-stage `WITH` pipelines
+//! - Correlated `EXISTS { ... }` and `COUNT { ... }` pattern subqueries
+//! - Entity-preserving `WITH` CTE chaining (nodes & edges carry `(id, labels, props)`)
+//! - N-ary `RolePattern` lowering for both adopted (`One`/`Many`) and owned graphs
 //! - Zero SQL string formatting or re-parsing.
 
 use std::collections::HashMap;
 
 use turso_ast as ast;
 use turso_graph_cypher::{
-    Clause, Direction, Expression, MatchClause, NodePattern, PathPattern, PatternElement,
-    ProjectionClause, ProjectionItem, Query, RelationshipPattern, Spanned,
+    Clause, Direction, Expression, MatchClause, NodePattern, PathPattern, Pattern, PatternElement,
+    ProjectionClause, ProjectionItem, Query, RelationshipPattern, RolePattern, Spanned,
 };
+use turso_graph_ir::RoleCardinality;
 
 use crate::error::{Error, Result};
 use crate::lower::ast_builder::{
-    and_all, bin, cte, exists, fn_call, join_cross, join_inner, join_left, json_path_literal,
-    lateral_subquery, lit_int, lit_text, name, one_select, or_all, qual, result_col,
-    select_from_one, sorted_col, table_call, table_ref,
+    and_all, bin, cte, exists, fn_call, fn_call_star, join_cross, join_inner, join_left,
+    json_path_literal, lateral_subquery, lit_int, lit_text, name, one_select, or_all, qual,
+    result_col, select_from_one, sorted_col, subquery, table_call, table_ref,
 };
 use crate::lower::expr::{contains_aggregate, lower_expr, ExprScope, VarBinding};
-use crate::lower::LowerOptions;
-use crate::schema_init::{owned_edges_table, owned_labels_table, owned_nodes_table};
+use crate::lower::{CompiledQuery, LowerOptions};
+use crate::schema_init::{
+    owned_edges_table, owned_labels_table, owned_nodes_table, owned_roles_table,
+};
 use crate::schema_state::{RegisteredGraph, RegisteredSource, SourceKind};
 
 /// Compiles a read-only Cypher `Query` (including `UNION` / `UNION ALL`) into
-/// `turso_ast::Select`.
+/// `turso_ast::Select` with positional parameter order.
 pub(crate) fn lower_query(
     graph: &RegisteredGraph,
     query: &Query,
     options: LowerOptions,
-) -> Result<ast::Select> {
+) -> Result<CompiledQuery> {
     let mut ctes = Vec::new();
     let mut recursive = false;
+    let mut shared_params = HashMap::new();
+    let mut shared_param_order = Vec::new();
     let mut alias_seq = 0usize;
 
     let first = lower_branch(
@@ -45,11 +52,16 @@ pub(crate) fn lower_query(
         &mut ctes,
         &mut recursive,
         &mut alias_seq,
+        &mut shared_params,
+        &mut shared_param_order,
     )?;
 
     if query.unions.is_empty() {
         let with = (!ctes.is_empty()).then_some(ast::With { recursive, ctes });
-        return Ok(ast::Select { with, ..first });
+        return Ok(CompiledQuery {
+            select: ast::Select { with, ..first },
+            param_order: shared_param_order,
+        });
     }
 
     let mut compounds = Vec::with_capacity(query.unions.len());
@@ -61,6 +73,8 @@ pub(crate) fn lower_query(
             &mut ctes,
             &mut recursive,
             &mut alias_seq,
+            &mut shared_params,
+            &mut shared_param_order,
         )?;
         compounds.push(ast::CompoundSelect {
             operator: if branch.all {
@@ -72,25 +86,102 @@ pub(crate) fn lower_query(
         });
     }
     let with = (!ctes.is_empty()).then_some(ast::With { recursive, ctes });
-    Ok(ast::Select {
-        with,
-        body: ast::SelectBody {
-            select: first.body.select,
-            compounds,
+    Ok(CompiledQuery {
+        select: ast::Select {
+            with,
+            body: ast::SelectBody {
+                select: first.body.select,
+                compounds,
+            },
+            order_by: first.order_by,
+            limit: first.limit,
         },
-        order_by: first.order_by,
-        limit: first.limit,
+        param_order: shared_param_order,
     })
+}
+
+/// Lowers a correlated `EXISTS { ... }`, `COUNT { ... }`, or inline pattern
+/// predicate against the active outer `ExprScope`.
+pub(crate) fn lower_pattern_subquery(
+    graph: &RegisteredGraph,
+    outer_scope: &mut ExprScope<'_>,
+    paths: &Pattern,
+    predicate: Option<&Spanned<Expression>>,
+    count: bool,
+) -> Result<Box<ast::Expr>> {
+    let mut sub_ctes = Vec::new();
+    let mut sub_recursive = false;
+
+    let mut stage = StageBuilder {
+        graph,
+        scope: ExprScope {
+            options: outer_scope.options,
+            graph: Some(graph),
+            vars: outer_scope.vars.clone(),
+            params: std::mem::take(&mut outer_scope.params),
+            param_order: std::mem::take(&mut outer_scope.param_order),
+            alias_seq: outer_scope.alias_seq,
+        },
+        base: None,
+        joins: Vec::new(),
+        predicates: Vec::new(),
+        ctes: &mut sub_ctes,
+        recursive: &mut sub_recursive,
+    };
+
+    let result = (|| -> Result<ast::Select> {
+        for element in &paths.elements {
+            match element {
+                PatternElement::Path(path) => stage.lower_path(path, false)?,
+                PatternElement::Roles(roles) => stage.lower_roles(roles, false)?,
+            }
+        }
+        if let Some(pred) = predicate {
+            let cond = lower_expr(&pred.value, &mut stage.scope)?;
+            stage.predicates.push(cond);
+        }
+        let from = stage.base.take().map(|select| ast::FromClause {
+            select,
+            joins: std::mem::take(&mut stage.joins),
+        });
+        let where_clause = and_all(std::mem::take(&mut stage.predicates));
+        let cols = if count {
+            vec![result_col(fn_call_star("count"), None)]
+        } else {
+            vec![result_col(lit_int(1), None)]
+        };
+        let with = (!stage.ctes.is_empty()).then(|| ast::With {
+            recursive: *stage.recursive,
+            ctes: std::mem::take(stage.ctes),
+        });
+        Ok(select_from_one(
+            with,
+            one_select(false, cols, from, where_clause, None),
+            Vec::new(),
+            None,
+        ))
+    })();
+
+    // Always restore parameter tables and alias counter back to the outer scope.
+    outer_scope.params = stage.scope.params;
+    outer_scope.param_order = stage.scope.param_order;
+    outer_scope.alias_seq = stage.scope.alias_seq;
+
+    let sel = result?;
+    if count {
+        Ok(subquery(sel))
+    } else {
+        Ok(exists(sel))
+    }
 }
 
 struct StageBuilder<'a> {
     graph: &'a RegisteredGraph,
-    scope: ExprScope,
+    scope: ExprScope<'a>,
     base: Option<Box<ast::SelectTable>>,
     joins: Vec<ast::JoinedSelectTable>,
     #[expect(clippy::vec_box, reason = "turso_ast expressions are stored boxed")]
     predicates: Vec<Box<ast::Expr>>,
-    next_alias: &'a mut usize,
     ctes: &'a mut Vec<ast::CommonTableExpr>,
     recursive: &'a mut bool,
 }
@@ -101,24 +192,27 @@ impl<'a> StageBuilder<'a> {
         options: LowerOptions,
         ctes: &'a mut Vec<ast::CommonTableExpr>,
         recursive: &'a mut bool,
-        next_alias: &'a mut usize,
+        alias_seq: usize,
+        params: HashMap<String, u32>,
+        param_order: Vec<String>,
     ) -> Self {
+        let mut scope = ExprScope::new(options, Some(graph));
+        scope.alias_seq = alias_seq;
+        scope.params = params;
+        scope.param_order = param_order;
         Self {
             graph,
-            scope: ExprScope::new(options),
+            scope,
             base: None,
             joins: Vec::new(),
             predicates: Vec::new(),
-            next_alias,
             ctes,
             recursive,
         }
     }
 
     fn fresh_alias(&mut self, prefix: &str) -> String {
-        let id = *self.next_alias;
-        *self.next_alias += 1;
-        format!("_{prefix}{id}")
+        self.scope.fresh_alias(prefix)
     }
 
     fn push_table(
@@ -169,11 +263,7 @@ impl<'a> StageBuilder<'a> {
         for element in &clause.paths.elements {
             match element {
                 PatternElement::Path(path) => self.lower_path(path, clause.optional)?,
-                PatternElement::Roles(_) => {
-                    return Err(Error::not_supported(
-                        "n-ary role patterns are not yet lowered in the Phase 2 compiler",
-                    ));
-                }
+                PatternElement::Roles(roles) => self.lower_roles(roles, clause.optional)?,
             }
         }
         if let Some(pred) = &clause.predicate {
@@ -213,19 +303,226 @@ impl<'a> StageBuilder<'a> {
         Ok(())
     }
 
+    fn lower_roles(&mut self, roles: &RolePattern, optional: bool) -> Result<()> {
+        let edge_alias = self.fresh_alias("e");
+        let graph_id = self.graph.id.get() as i64;
+
+        if self.graph.owned {
+            let edge_table = owned_edges_table(graph_id);
+            let mut edge_conds = Vec::new();
+            if !roles.types.is_empty() {
+                let preds = roles
+                    .types
+                    .iter()
+                    .map(|t| {
+                        bin(
+                            qual(&edge_alias, "type"),
+                            ast::Operator::Equals,
+                            lit_text(&t.value),
+                        )
+                    })
+                    .collect();
+                if let Some(pred) = or_all(preds) {
+                    edge_conds.push(pred);
+                }
+            }
+            for (prop_name, prop_expr) in &roles.properties {
+                let rhs = lower_expr(&prop_expr.value, &mut self.scope)?;
+                let lhs = fn_call(
+                    "jsonb_extract",
+                    vec![
+                        qual(&edge_alias, "props"),
+                        json_path_literal(&prop_name.value),
+                    ],
+                );
+                edge_conds.push(bin(lhs, ast::Operator::Equals, rhs));
+            }
+            self.push_table(
+                table_ref(&edge_table, Some(&edge_alias)),
+                optional,
+                and_all(edge_conds),
+            );
+            if let Some(var) = &roles.variable {
+                self.scope.vars.insert(
+                    var.value.clone(),
+                    VarBinding::owned_edge_table(edge_alias.clone()),
+                );
+            }
+
+            let role_table = owned_roles_table(graph_id);
+            for arg in &roles.roles {
+                let role_name = &arg.name.value;
+                let r_alias = self.fresh_alias("r");
+                let r_on = and_all(vec![
+                    bin(
+                        qual(&r_alias, "eid"),
+                        ast::Operator::Equals,
+                        qual(&edge_alias, "id"),
+                    ),
+                    bin(
+                        qual(&r_alias, "role"),
+                        ast::Operator::Equals,
+                        lit_text(role_name),
+                    ),
+                ]);
+                self.push_table(table_ref(&role_table, Some(&r_alias)), optional, r_on);
+                let player_id_col = qual(&r_alias, "nid");
+                self.bind_role_player(&arg.player.value, player_id_col, None, optional)?;
+            }
+            Ok(())
+        } else {
+            let source = resolve_adopted_rel_source(self.graph, &roles.types)?;
+            let mut edge_conds = Vec::new();
+            for (prop_name, prop_expr) in &roles.properties {
+                let rhs = lower_expr(&prop_expr.value, &mut self.scope)?;
+                edge_conds.push(bin(
+                    qual(&edge_alias, &prop_name.value),
+                    ast::Operator::Equals,
+                    rhs,
+                ));
+            }
+            self.push_table(
+                table_ref(&source.table_name, Some(&edge_alias)),
+                optional,
+                and_all(edge_conds),
+            );
+            let (s_col, e_col) = extract_binary_role_cols(source)
+                .unwrap_or_else(|_| (source.id_col.clone(), source.id_col.clone()));
+            if let Some(var) = &roles.variable {
+                self.scope.vars.insert(
+                    var.value.clone(),
+                    VarBinding::AdoptedEdge {
+                        alias: edge_alias.clone(),
+                        id_col: source.id_col.clone(),
+                        start_col: s_col,
+                        end_col: e_col,
+                        source_name: source.name.clone(),
+                    },
+                );
+            }
+
+            for arg in &roles.roles {
+                let role = source
+                    .roles
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(&arg.name.value))
+                    .ok_or_else(|| {
+                        Error::catalog(format!(
+                            "unknown role `{}` on relationship `{}`",
+                            arg.name.value, source.name
+                        ))
+                    })?;
+                let target_source = role
+                    .target_source_id
+                    .and_then(|sid| self.graph.sources.iter().find(|s| s.id == sid));
+                let player_id_expr = match role.cardinality {
+                    RoleCardinality::One => {
+                        let col = role.col_name.as_deref().ok_or_else(|| {
+                            Error::catalog(format!("role `{}` has no column", role.name))
+                        })?;
+                        qual(&edge_alias, col)
+                    }
+                    RoleCardinality::Many => {
+                        let spill_tbl = role.col_name.as_deref().ok_or_else(|| {
+                            Error::catalog(format!("MANY role `{}` has no spill table", role.name))
+                        })?;
+                        let s_alias = self.fresh_alias("sp");
+                        let on = bin(
+                            qual(&s_alias, "rel_id"),
+                            ast::Operator::Equals,
+                            qual(&edge_alias, &source.id_col),
+                        );
+                        self.push_table(table_ref(spill_tbl, Some(&s_alias)), optional, Some(on));
+                        qual(&s_alias, "node_id")
+                    }
+                };
+                self.bind_role_player(&arg.player.value, player_id_expr, target_source, optional)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn bind_role_player(
+        &mut self,
+        player: &Expression,
+        role_node_id: Box<ast::Expr>,
+        target_source: Option<&RegisteredSource>,
+        optional: bool,
+    ) -> Result<()> {
+        if let Expression::Variable(var) = player {
+            if let Some(existing) = self.scope.vars.get(var).cloned() {
+                let existing_id = match existing {
+                    VarBinding::OwnedNode { alias, id_col, .. }
+                    | VarBinding::AdoptedNode { alias, id_col, .. } => qual(&alias, &id_col),
+                    VarBinding::Scalar { expr } => expr,
+                    _ => {
+                        return Err(Error::catalog(format!(
+                            "role player `{var}` is not bound to a node"
+                        )));
+                    }
+                };
+                self.push_filter(
+                    bin(existing_id, ast::Operator::Equals, role_node_id),
+                    optional,
+                );
+                return Ok(());
+            }
+            let alias = self.fresh_alias("n");
+            let graph_id = self.graph.id.get() as i64;
+            if self.graph.owned {
+                let nodes_tbl = owned_nodes_table(graph_id);
+                let on = bin(qual(&alias, "id"), ast::Operator::Equals, role_node_id);
+                self.push_table(table_ref(&nodes_tbl, Some(&alias)), optional, Some(on));
+                self.scope
+                    .vars
+                    .insert(var.clone(), VarBinding::owned_node_table(alias, graph_id));
+            } else {
+                let src = target_source
+                    .or_else(|| self.graph.node_sources().next())
+                    .ok_or_else(|| Error::catalog("no node source available for role player"))?;
+                let on = bin(
+                    qual(&alias, &src.id_col),
+                    ast::Operator::Equals,
+                    role_node_id,
+                );
+                self.push_table(table_ref(&src.table_name, Some(&alias)), optional, Some(on));
+                self.scope.vars.insert(
+                    var.clone(),
+                    VarBinding::AdoptedNode {
+                        alias,
+                        id_col: src.id_col.clone(),
+                        source_name: src.name.clone(),
+                    },
+                );
+            }
+            return Ok(());
+        }
+        let expr = lower_expr(player, &mut self.scope)?;
+        self.push_filter(bin(role_node_id, ast::Operator::Equals, expr), optional);
+        Ok(())
+    }
+
     fn bind_node(&mut self, pat: &NodePattern, optional: bool) -> Result<BoundNode> {
         if let Some(var) = &pat.variable {
             if let Some(existing) = self.scope.vars.get(&var.value).cloned() {
                 let bound = match existing {
-                    VarBinding::OwnedNode { alias, graph_id } => BoundNode {
+                    VarBinding::OwnedNode {
                         alias,
-                        id_col: "id".to_owned(),
+                        id_col,
+                        props_col,
+                        graph_id,
+                        ..
+                    } => BoundNode {
+                        alias,
+                        id_col,
+                        props_col,
                         owned: true,
                         graph_id,
                     },
                     VarBinding::AdoptedNode { alias, id_col, .. } => BoundNode {
                         alias,
                         id_col,
+                        props_col: String::new(),
                         owned: false,
                         graph_id: self.graph.id.get() as i64,
                     },
@@ -272,21 +569,19 @@ impl<'a> StageBuilder<'a> {
             let bound = BoundNode {
                 alias: alias.clone(),
                 id_col: "id".to_owned(),
+                props_col: "props".to_owned(),
                 owned: true,
                 graph_id,
             };
             if let Some(var) = &pat.variable {
                 self.scope.vars.insert(
                     var.value.clone(),
-                    VarBinding::OwnedNode {
-                        alias: alias.clone(),
-                        graph_id,
-                    },
+                    VarBinding::owned_node_table(alias.clone(), graph_id),
                 );
             }
-            // Extra labels beyond the first driving label + inline property map.
             for extra_lbl in pat.labels.iter().skip(1) {
-                let pred = owned_label_exists(graph_id, &alias, &extra_lbl.value);
+                let el_alias = self.fresh_alias("el");
+                let pred = owned_label_exists(graph_id, &alias, "id", &extra_lbl.value, &el_alias);
                 self.push_filter(pred, optional);
             }
             self.add_property_filters(&bound, &pat.properties, optional)?;
@@ -297,6 +592,7 @@ impl<'a> StageBuilder<'a> {
             let bound = BoundNode {
                 alias: alias.clone(),
                 id_col: source.id_col.clone(),
+                props_col: String::new(),
                 owned: false,
                 graph_id,
             };
@@ -323,7 +619,14 @@ impl<'a> StageBuilder<'a> {
     ) -> Result<()> {
         if bound.owned {
             for lbl in &pat.labels {
-                let pred = owned_label_exists(bound.graph_id, &bound.alias, &lbl.value);
+                let el_alias = self.fresh_alias("el");
+                let pred = owned_label_exists(
+                    bound.graph_id,
+                    &bound.alias,
+                    &bound.id_col,
+                    &lbl.value,
+                    &el_alias,
+                );
                 self.push_filter(pred, optional);
             }
         }
@@ -342,7 +645,7 @@ impl<'a> StageBuilder<'a> {
                 fn_call(
                     "jsonb_extract",
                     vec![
-                        qual(&bound.alias, "props"),
+                        qual(&bound.alias, &bound.props_col),
                         json_path_literal(&prop_name.value),
                     ],
                 )
@@ -459,9 +762,7 @@ impl<'a> StageBuilder<'a> {
             if self.graph.owned {
                 self.scope.vars.insert(
                     var.value.clone(),
-                    VarBinding::OwnedEdge {
-                        alias: edge_alias.clone(),
-                    },
+                    VarBinding::owned_edge_table(edge_alias.clone()),
                 );
             } else {
                 self.scope.vars.insert(
@@ -469,6 +770,8 @@ impl<'a> StageBuilder<'a> {
                     VarBinding::AdoptedEdge {
                         alias: edge_alias.clone(),
                         id_col,
+                        start_col: start_col.clone(),
+                        end_col: end_col.clone(),
                         source_name: edge_source_name.unwrap_or_default(),
                     },
                 );
@@ -507,7 +810,8 @@ impl<'a> StageBuilder<'a> {
 
     /// Lowers a variable-length pattern `[*min..max]` directly into a
     /// rowid-queued `WITH RECURSIVE` CTE over covering edge indexes (or adopted
-    /// FK edge tables), with trail edge-uniqueness cycle prevention.
+    /// FK edge tables), with trail edge-uniqueness cycle prevention and 0-hop
+    /// support.
     fn lower_var_length_step(
         &mut self,
         prev: &BoundNode,
@@ -571,44 +875,70 @@ impl<'a> StageBuilder<'a> {
             )
         };
 
-        // Base case: 1-hop edges (plus 0-hop self rows if min_hops == 0).
-        let base_edge_sel = one_select(
-            false,
-            vec![
-                result_col(qual("e0", base_from_col), Some("start_id")),
-                result_col(qual("e0", base_to_col), Some("end_id")),
-                result_col(lit_int(1), Some("hops")),
-                result_col(visited_init("e0"), Some("visited")),
-            ],
-            Some(ast::FromClause {
-                select: table_ref(&edge_table, Some("e0")),
-                joins: Vec::new(),
-            }),
-            type_filter("e0"),
-            None,
-        );
-
         let mut compounds = Vec::new();
-        if rel.direction == Direction::Both {
-            compounds.push(ast::CompoundSelect {
-                operator: ast::CompoundOperator::UnionAll,
-                select: one_select(
-                    false,
-                    vec![
-                        result_col(qual("e0r", &end_col), Some("start_id")),
-                        result_col(qual("e0r", &start_col), Some("end_id")),
-                        result_col(lit_int(1), Some("hops")),
-                        result_col(visited_init("e0r"), Some("visited")),
-                    ],
-                    Some(ast::FromClause {
-                        select: table_ref(&edge_table, Some("e0r")),
-                        joins: Vec::new(),
-                    }),
-                    type_filter("e0r"),
-                    None,
-                ),
-            });
-        }
+        let base_sel = if min_hops == 0 {
+            // Seed with 0-hop self rows from the node table.
+            let (node_tbl, node_id_col) = if self.graph.owned {
+                (owned_nodes_table(graph_id), "id".to_owned())
+            } else {
+                let src = self.graph.node_sources().next().ok_or_else(|| {
+                    Error::catalog("variable-length 0-hop pattern requires a node source")
+                })?;
+                (src.table_name.clone(), src.id_col.clone())
+            };
+            one_select(
+                false,
+                vec![
+                    result_col(qual("n0", &node_id_col), Some("start_id")),
+                    result_col(qual("n0", &node_id_col), Some("end_id")),
+                    result_col(lit_int(0), Some("hops")),
+                    result_col(lit_text(","), Some("visited")),
+                ],
+                Some(ast::FromClause {
+                    select: table_ref(&node_tbl, Some("n0")),
+                    joins: Vec::new(),
+                }),
+                None,
+                None,
+            )
+        } else {
+            let base_edge_sel = one_select(
+                false,
+                vec![
+                    result_col(qual("e0", base_from_col), Some("start_id")),
+                    result_col(qual("e0", base_to_col), Some("end_id")),
+                    result_col(lit_int(1), Some("hops")),
+                    result_col(visited_init("e0"), Some("visited")),
+                ],
+                Some(ast::FromClause {
+                    select: table_ref(&edge_table, Some("e0")),
+                    joins: Vec::new(),
+                }),
+                type_filter("e0"),
+                None,
+            );
+            if rel.direction == Direction::Both {
+                compounds.push(ast::CompoundSelect {
+                    operator: ast::CompoundOperator::UnionAll,
+                    select: one_select(
+                        false,
+                        vec![
+                            result_col(qual("e0r", &end_col), Some("start_id")),
+                            result_col(qual("e0r", &start_col), Some("end_id")),
+                            result_col(lit_int(1), Some("hops")),
+                            result_col(visited_init("e0r"), Some("visited")),
+                        ],
+                        Some(ast::FromClause {
+                            select: table_ref(&edge_table, Some("e0r")),
+                            joins: Vec::new(),
+                        }),
+                        type_filter("e0r"),
+                        None,
+                    ),
+                });
+            }
+            base_edge_sel
+        };
 
         // Recursive step: extend paths up to `max_hops` while preventing edge reuse.
         let step_branch = |from_c: &str, to_c: &str| -> ast::OneSelect {
@@ -662,21 +992,23 @@ impl<'a> StageBuilder<'a> {
             )
         };
 
-        compounds.push(ast::CompoundSelect {
-            operator: ast::CompoundOperator::UnionAll,
-            select: step_branch(base_from_col, base_to_col),
-        });
-        if rel.direction == Direction::Both {
+        if max_hops > 0 {
             compounds.push(ast::CompoundSelect {
                 operator: ast::CompoundOperator::UnionAll,
-                select: step_branch(&end_col, &start_col),
+                select: step_branch(base_from_col, base_to_col),
             });
+            if rel.direction == Direction::Both {
+                compounds.push(ast::CompoundSelect {
+                    operator: ast::CompoundOperator::UnionAll,
+                    select: step_branch(&end_col, &start_col),
+                });
+            }
         }
 
         let cte_select = ast::Select {
             with: None,
             body: ast::SelectBody {
-                select: base_edge_sel,
+                select: base_sel,
                 compounds,
             },
             order_by: Vec::new(),
@@ -735,9 +1067,8 @@ impl<'a> StageBuilder<'a> {
 
     fn lower_call_subquery(&mut self, sub_query: &Query) -> Result<()> {
         // Compile CALL { ... } as a correlated LATERAL subquery (new on main!).
-        let sub_select = lower_query(self.graph, sub_query, self.scope.options)?;
+        let compiled = lower_query(self.graph, sub_query, self.scope.options)?;
         let sub_alias = self.fresh_alias("call");
-        // Record projected aliases from the inner RETURN so outer clauses see them.
         if let Some(Clause::Return(ret)) = sub_query.clauses.last().map(|c| &c.value) {
             for (idx, item) in ret.items.iter().enumerate() {
                 if let ProjectionItem::Expression { expression, alias } = item {
@@ -751,7 +1082,216 @@ impl<'a> StageBuilder<'a> {
                 }
             }
         }
-        self.push_table(lateral_subquery(sub_select, &sub_alias), false, None);
+        self.push_table(lateral_subquery(compiled.select, &sub_alias), false, None);
+        Ok(())
+    }
+
+    /// Lowers a `WITH` clause into a CTE while preserving owned node/edge
+    /// entity metadata (`labels`, `props`, `type`, `src`, `dst`) so subsequent
+    /// stages can keep reading `n.prop`, `labels(n)`, `n:Label`, and matching
+    /// further hops from `n`.
+    fn lower_with(&mut self, with_proj: &ProjectionClause) -> Result<()> {
+        let mut columns = Vec::new();
+        let mut col_names = Vec::new();
+        let mut has_agg = false;
+        let mut non_agg_exprs = Vec::new();
+        let mut alias_map: HashMap<String, Box<ast::Expr>> = HashMap::new();
+        let mut exported: Vec<(String, ExportedKind)> = Vec::new();
+
+        for (idx, item) in with_proj.items.iter().enumerate() {
+            match item {
+                ProjectionItem::All(_) => {
+                    let mut names = self.scope.vars.keys().cloned().collect::<Vec<_>>();
+                    names.sort();
+                    for var_name in names {
+                        self.push_with_var_export(
+                            &var_name,
+                            &var_name,
+                            &mut columns,
+                            &mut col_names,
+                            &mut non_agg_exprs,
+                            &mut alias_map,
+                            &mut exported,
+                        )?;
+                    }
+                }
+                ProjectionItem::Expression { expression, alias } => {
+                    let col_alias = projection_alias(expression, alias.as_ref(), idx);
+                    if let Expression::Variable(src_var) = &expression.value {
+                        if matches!(
+                            self.scope.vars.get(src_var),
+                            Some(VarBinding::OwnedNode { .. } | VarBinding::OwnedEdge { .. })
+                        ) {
+                            self.push_with_var_export(
+                                src_var,
+                                &col_alias,
+                                &mut columns,
+                                &mut col_names,
+                                &mut non_agg_exprs,
+                                &mut alias_map,
+                                &mut exported,
+                            )?;
+                            continue;
+                        }
+                    }
+                    let lowered = lower_expr(&expression.value, &mut self.scope)?;
+                    if contains_aggregate(&expression.value) {
+                        has_agg = true;
+                    } else {
+                        non_agg_exprs.push(lowered.clone());
+                    }
+                    alias_map.insert(col_alias.clone(), lowered.clone());
+                    columns.push(result_col(lowered, Some(&col_alias)));
+                    col_names.push(col_alias.clone());
+                    exported.push((col_alias, ExportedKind::Scalar));
+                }
+            }
+        }
+
+        let cte_select =
+            self.build_projection_select(with_proj, columns, has_agg, non_agg_exprs, &alias_map)?;
+        let cte_name = self.fresh_alias("w");
+        let col_refs = col_names.iter().map(String::as_str).collect::<Vec<_>>();
+        self.ctes.push(cte(&cte_name, &col_refs, cte_select));
+
+        let next_alias = self.fresh_alias("ws");
+        self.scope.vars.clear();
+        for (var_name, kind) in exported {
+            let binding = match kind {
+                ExportedKind::Scalar => VarBinding::Scalar {
+                    expr: qual(&next_alias, &var_name),
+                },
+                ExportedKind::OwnedNode {
+                    labels_col,
+                    props_col,
+                    graph_id,
+                } => VarBinding::OwnedNode {
+                    alias: next_alias.clone(),
+                    id_col: var_name.clone(),
+                    labels_col,
+                    props_col,
+                    graph_id,
+                },
+                ExportedKind::OwnedEdge {
+                    type_col,
+                    src_col,
+                    dst_col,
+                    props_col,
+                } => VarBinding::OwnedEdge {
+                    alias: next_alias.clone(),
+                    id_col: var_name.clone(),
+                    type_col,
+                    src_col,
+                    dst_col,
+                    props_col,
+                },
+            };
+            self.scope.vars.insert(var_name, binding);
+        }
+        self.base = Some(table_ref(&cte_name, Some(&next_alias)));
+        if let Some(pred) = &with_proj.predicate {
+            let cond = lower_expr(&pred.value, &mut self.scope)?;
+            self.predicates.push(cond);
+        }
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal CTE projection helper")]
+    #[expect(clippy::vec_box, reason = "turso_ast stores expressions boxed")]
+    fn push_with_var_export(
+        &mut self,
+        src_var: &str,
+        out_name: &str,
+        columns: &mut Vec<ast::ResultColumn>,
+        col_names: &mut Vec<String>,
+        non_agg_exprs: &mut Vec<Box<ast::Expr>>,
+        alias_map: &mut HashMap<String, Box<ast::Expr>>,
+        exported: &mut Vec<(String, ExportedKind)>,
+    ) -> Result<()> {
+        match self.scope.vars.get(src_var).cloned() {
+            Some(VarBinding::OwnedNode {
+                alias,
+                id_col,
+                labels_col,
+                props_col,
+                graph_id,
+            }) => {
+                let id_e = qual(&alias, &id_col);
+                let lbl_e = qual(&alias, &labels_col);
+                let prp_e = qual(&alias, &props_col);
+                let out_lbl = format!("_{out_name}__labels");
+                let out_prp = format!("_{out_name}__props");
+                alias_map.insert(out_name.to_owned(), id_e.clone());
+                non_agg_exprs.push(id_e.clone());
+                non_agg_exprs.push(lbl_e.clone());
+                non_agg_exprs.push(prp_e.clone());
+                columns.push(result_col(id_e, Some(out_name)));
+                columns.push(result_col(lbl_e, Some(&out_lbl)));
+                columns.push(result_col(prp_e, Some(&out_prp)));
+                col_names.push(out_name.to_owned());
+                col_names.push(out_lbl.clone());
+                col_names.push(out_prp.clone());
+                exported.push((
+                    out_name.to_owned(),
+                    ExportedKind::OwnedNode {
+                        labels_col: out_lbl,
+                        props_col: out_prp,
+                        graph_id,
+                    },
+                ));
+            }
+            Some(VarBinding::OwnedEdge {
+                alias,
+                id_col,
+                type_col,
+                src_col,
+                dst_col,
+                props_col,
+            }) => {
+                let id_e = qual(&alias, &id_col);
+                let typ_e = qual(&alias, &type_col);
+                let src_e = qual(&alias, &src_col);
+                let dst_e = qual(&alias, &dst_col);
+                let prp_e = qual(&alias, &props_col);
+                let out_typ = format!("_{out_name}__type");
+                let out_src = format!("_{out_name}__src");
+                let out_dst = format!("_{out_name}__dst");
+                let out_prp = format!("_{out_name}__props");
+                alias_map.insert(out_name.to_owned(), id_e.clone());
+                non_agg_exprs.push(id_e.clone());
+                non_agg_exprs.push(typ_e.clone());
+                non_agg_exprs.push(src_e.clone());
+                non_agg_exprs.push(dst_e.clone());
+                non_agg_exprs.push(prp_e.clone());
+                columns.push(result_col(id_e, Some(out_name)));
+                columns.push(result_col(typ_e, Some(&out_typ)));
+                columns.push(result_col(src_e, Some(&out_src)));
+                columns.push(result_col(dst_e, Some(&out_dst)));
+                columns.push(result_col(prp_e, Some(&out_prp)));
+                col_names.push(out_name.to_owned());
+                col_names.push(out_typ.clone());
+                col_names.push(out_src.clone());
+                col_names.push(out_dst.clone());
+                col_names.push(out_prp.clone());
+                exported.push((
+                    out_name.to_owned(),
+                    ExportedKind::OwnedEdge {
+                        type_col: out_typ,
+                        src_col: out_src,
+                        dst_col: out_dst,
+                        props_col: out_prp,
+                    },
+                ));
+            }
+            _ => {
+                let expr = lower_expr(&Expression::Variable(src_var.to_owned()), &mut self.scope)?;
+                alias_map.insert(out_name.to_owned(), expr.clone());
+                non_agg_exprs.push(expr.clone());
+                columns.push(result_col(expr, Some(out_name)));
+                col_names.push(out_name.to_owned());
+                exported.push((out_name.to_owned(), ExportedKind::Scalar));
+            }
+        }
         Ok(())
     }
 
@@ -788,6 +1328,18 @@ impl<'a> StageBuilder<'a> {
             }
         }
 
+        self.build_projection_select(proj, columns, has_agg, non_agg_exprs, &alias_map)
+    }
+
+    #[expect(clippy::vec_box, reason = "turso_ast stores expressions boxed")]
+    fn build_projection_select(
+        &mut self,
+        proj: &ProjectionClause,
+        columns: Vec<ast::ResultColumn>,
+        has_agg: bool,
+        non_agg_exprs: Vec<Box<ast::Expr>>,
+        alias_map: &HashMap<String, Box<ast::Expr>>,
+    ) -> Result<ast::Select> {
         let from = self.base.take().map(|select| ast::FromClause {
             select,
             joins: std::mem::take(&mut self.joins),
@@ -857,74 +1409,84 @@ impl<'a> StageBuilder<'a> {
     }
 }
 
+enum ExportedKind {
+    Scalar,
+    OwnedNode {
+        labels_col: String,
+        props_col: String,
+        graph_id: i64,
+    },
+    OwnedEdge {
+        type_col: String,
+        src_col: String,
+        dst_col: String,
+        props_col: String,
+    },
+}
+
 struct BoundNode {
     alias: String,
     id_col: String,
+    props_col: String,
     owned: bool,
     graph_id: i64,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads shared CTE/alias/param state across UNION branches"
+)]
 fn lower_branch(
     graph: &RegisteredGraph,
     clauses: &[Spanned<Clause>],
     options: LowerOptions,
     ctes: &mut Vec<ast::CommonTableExpr>,
     recursive: &mut bool,
-    next_alias: &mut usize,
+    alias_seq: &mut usize,
+    shared_params: &mut HashMap<String, u32>,
+    shared_param_order: &mut Vec<String>,
 ) -> Result<ast::Select> {
-    let mut stage = StageBuilder::new(graph, options, ctes, recursive, next_alias);
+    let mut stage = StageBuilder::new(
+        graph,
+        options,
+        ctes,
+        recursive,
+        *alias_seq,
+        std::mem::take(shared_params),
+        std::mem::take(shared_param_order),
+    );
 
-    for clause in clauses {
-        match &clause.value {
-            Clause::Match(m) => stage.lower_match(m)?,
-            Clause::Unwind(u) => stage.lower_unwind(&u.expression.value, &u.alias.value)?,
-            Clause::CallSubquery(sub) => stage.lower_call_subquery(sub)?,
-            Clause::With(with_proj) => {
-                // Materialize the stage before WITH as a CTE and start the next
-                // stage reading from it.
-                let cte_select = stage.finish_projection(with_proj)?;
-                let cte_name = stage.fresh_alias("w");
-                let mut exported_vars = Vec::new();
-                for (idx, item) in with_proj.items.iter().enumerate() {
-                    if let ProjectionItem::Expression { expression, alias } = item {
-                        let col_name = projection_alias(expression, alias.as_ref(), idx);
-                        exported_vars.push(col_name);
-                    }
+    let result = (|| -> Result<ast::Select> {
+        for clause in clauses {
+            match &clause.value {
+                Clause::Match(m) => stage.lower_match(m)?,
+                Clause::Unwind(u) => stage.lower_unwind(&u.expression.value, &u.alias.value)?,
+                Clause::CallSubquery(sub) => stage.lower_call_subquery(sub)?,
+                Clause::With(with_proj) => stage.lower_with(with_proj)?,
+                Clause::Return(ret) => return stage.finish_projection(ret),
+                other => {
+                    return Err(Error::not_supported(format!(
+                        "clause `{other:?}` is not valid in a read-only query"
+                    )));
                 }
-                let col_refs = exported_vars.iter().map(String::as_str).collect::<Vec<_>>();
-                stage.ctes.push(cte(&cte_name, &col_refs, cte_select));
-
-                let next_scope_alias = stage.fresh_alias("ws");
-                stage.scope.vars.clear();
-                for var_name in exported_vars {
-                    stage.scope.vars.insert(
-                        var_name.clone(),
-                        VarBinding::Scalar {
-                            expr: qual(&next_scope_alias, &var_name),
-                        },
-                    );
-                }
-                stage.base = Some(table_ref(&cte_name, Some(&next_scope_alias)));
-                if let Some(pred) = &with_proj.predicate {
-                    let cond = lower_expr(&pred.value, &mut stage.scope)?;
-                    stage.predicates.push(cond);
-                }
-            }
-            Clause::Return(ret) => {
-                return stage.finish_projection(ret);
-            }
-            other => {
-                return Err(Error::not_supported(format!(
-                    "clause `{other:?}` is not valid in a read-only query"
-                )));
             }
         }
-    }
+        Err(Error::catalog("read query has no RETURN clause"))
+    })();
 
-    Err(Error::catalog("read query has no RETURN clause"))
+    *alias_seq = stage.scope.alias_seq;
+    *shared_params = stage.scope.params;
+    *shared_param_order = stage.scope.param_order;
+    result
 }
 
-fn owned_label_exists(graph_id: i64, node_alias: &str, label: &str) -> Box<ast::Expr> {
+fn owned_label_exists(
+    graph_id: i64,
+    node_alias: &str,
+    node_id_col: &str,
+    label: &str,
+    lbl_alias: &str,
+) -> Box<ast::Expr> {
     let lbl_table = owned_labels_table(graph_id);
     exists(select_from_one(
         None,
@@ -932,16 +1494,20 @@ fn owned_label_exists(graph_id: i64, node_alias: &str, label: &str) -> Box<ast::
             false,
             vec![result_col(lit_int(1), None)],
             Some(ast::FromClause {
-                select: table_ref(&lbl_table, Some("_el")),
+                select: table_ref(&lbl_table, Some(lbl_alias)),
                 joins: Vec::new(),
             }),
             Some(bin(
-                bin(qual("_el", "label"), ast::Operator::Equals, lit_text(label)),
+                bin(
+                    qual(lbl_alias, "label"),
+                    ast::Operator::Equals,
+                    lit_text(label),
+                ),
                 ast::Operator::And,
                 bin(
-                    qual("_el", "nid"),
+                    qual(lbl_alias, "nid"),
                     ast::Operator::Equals,
-                    qual(node_alias, "id"),
+                    qual(node_alias, node_id_col),
                 ),
             )),
             None,

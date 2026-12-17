@@ -1,10 +1,12 @@
 //! Cypher mutation executor (`CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`,
-//! `DETACH DELETE`) over minimal owned storage (`__turso_internal_g_{n,l,e}{id}`)
-//! and `__turso_internal_g_seq`.
+//! `DETACH DELETE`, `FOREACH`, `UNWIND`, `WITH`, and n-ary `RolePattern`) over
+//! minimal owned storage (`__turso_internal_g_{n,l,e,r}{id}`) and
+//! `__turso_internal_g_seq`.
 //!
 //! Runs atomically inside `with_write_tx`, uses native JSONB (`jsonb`,
-//! `jsonb_set`, `jsonb_remove`) for properties and labels, and evaluates any
-//! trailing `RETURN` clause via compiled `turso_ast` `SELECT` in VDBE.
+//! `jsonb_set`, `jsonb_remove`, `jsonb_patch`) for properties and labels, binds
+//! `$param` parameters, and evaluates any trailing `RETURN` clause via compiled
+//! `turso_ast` `SELECT` in VDBE.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -12,27 +14,33 @@ use std::sync::Arc;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use turso_ast as ast;
+use turso_core::namespace::NamespaceId;
 use turso_core::{Connection, Numeric, Value};
 use turso_graph_cypher::{
-    Clause, CreateClause, DeleteClause, Direction, Expression, Literal, MatchClause, MergeClause,
-    NodePattern, PathPattern, PatternElement, ProjectionClause, Query, RelationshipPattern,
-    RemoveClause, SetClause, SetItem, Spanned,
+    Clause, CreateClause, DeleteClause, Direction, Expression, ForeachClause, Literal, MatchClause,
+    MergeClause, NodePattern, PathPattern, PatternElement, ProjectionClause, Query,
+    RelationshipPattern, RemoveClause, RolePattern, SetClause, SetItem, Spanned,
 };
 
 use crate::catalog::{next_id, with_write_tx};
 use crate::error::{Error, Result};
 use crate::lower::ast_builder::{
-    and_all, bin, lit_int, one_select, qual, result_col, select_from_one, sorted_col, table_ref,
+    and_all, bin, lit_int, lit_null, lit_real, lit_text, one_select, qual, result_col,
+    select_from_one, sorted_col, table_ref,
 };
 use crate::lower::expr::{contains_aggregate, lower_expr, ExprScope, VarBinding};
 use crate::lower::LowerOptions;
-use crate::schema_init::{owned_edges_table, owned_labels_table, owned_nodes_table};
+use crate::params::Parameters;
+use crate::schema_init::{
+    owned_edges_table, owned_labels_table, owned_nodes_table, owned_roles_table, INTERNAL_PREFIX,
+};
 use crate::schema_state::RegisteredGraph;
 
-#[derive(Debug, Clone, Copy)]
-enum BoundEntity {
+#[derive(Debug, Clone)]
+enum BoundValue {
     Node(i64),
     Edge(i64),
+    Scalar(Value),
 }
 
 /// Executes a mutating Cypher `Query` atomically and returns rows from any
@@ -41,6 +49,7 @@ pub(crate) fn execute_mutation(
     conn: &Arc<Connection>,
     graph: &RegisteredGraph,
     query: &Query,
+    params: &Parameters,
     options: LowerOptions,
 ) -> Result<Vec<Vec<Value>>> {
     if !graph.owned {
@@ -50,71 +59,236 @@ pub(crate) fn execute_mutation(
     }
     let graph_id = graph.id.get() as i64;
     with_write_tx(conn, || {
-        // Maintain one or more binding rows (initially one empty row if there
-        // is no leading MATCH clause).
-        let mut rows: Vec<HashMap<String, BoundEntity>> = vec![HashMap::new()];
+        let mut rows: Vec<HashMap<String, BoundValue>> = vec![HashMap::new()];
         let mut return_clause: Option<&ProjectionClause> = None;
 
         for spanned in &query.clauses {
             match &spanned.value {
-                Clause::Match(m) => {
-                    rows = match_binding_rows(conn, graph, m, &rows, options)?;
-                }
-                Clause::Create(c) => {
-                    for binding in &mut rows {
-                        exec_create(conn, graph_id, c, binding)?;
-                    }
-                }
-                Clause::Merge(m) => {
-                    for binding in &mut rows {
-                        exec_merge(conn, graph, graph_id, m, binding, options)?;
-                    }
-                }
-                Clause::Set(s) => {
-                    for binding in &rows {
-                        exec_set(conn, graph_id, s, binding)?;
-                    }
-                }
-                Clause::Remove(r) => {
-                    for binding in &rows {
-                        exec_remove(conn, graph_id, r, binding)?;
-                    }
-                }
-                Clause::Delete(d) => {
-                    for binding in &rows {
-                        exec_delete(conn, graph_id, d, binding)?;
-                    }
-                }
                 Clause::Return(ret) => {
                     return_clause = Some(ret);
                 }
-                other => {
-                    return Err(Error::not_supported(format!(
-                        "clause `{other:?}` not yet supported inside mutation pipeline"
-                    )));
+                _ => {
+                    exec_clause(
+                        conn,
+                        graph,
+                        graph_id,
+                        &spanned.value,
+                        &mut rows,
+                        params,
+                        options,
+                    )?;
                 }
             }
         }
 
         match return_clause {
-            Some(ret) => eval_mutation_return(conn, graph_id, ret, &rows, options),
+            Some(ret) => eval_mutation_return(conn, graph, graph_id, ret, &rows, params, options),
             None => Ok(Vec::new()),
         }
     })
+}
+
+fn exec_clause(
+    conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
+    graph_id: i64,
+    clause: &Clause,
+    rows: &mut Vec<HashMap<String, BoundValue>>,
+    params: &Parameters,
+    options: LowerOptions,
+) -> Result<()> {
+    match clause {
+        Clause::Match(m) => {
+            *rows = match_binding_rows(conn, graph, m, rows, params, options)?;
+        }
+        Clause::Unwind(u) => {
+            let mut next_rows = Vec::new();
+            for binding in rows.iter() {
+                let items =
+                    eval_list_expr(conn, graph, graph_id, &u.expression.value, binding, params)?;
+                for item in items {
+                    let mut cloned = binding.clone();
+                    cloned.insert(u.alias.value.clone(), BoundValue::Scalar(item));
+                    next_rows.push(cloned);
+                }
+            }
+            *rows = next_rows;
+        }
+        Clause::With(with_proj) => {
+            *rows = eval_mutation_with(conn, graph, graph_id, with_proj, rows, params, options)?;
+        }
+        Clause::Create(c) => {
+            for binding in rows.iter_mut() {
+                exec_create(conn, graph, graph_id, c, binding, params)?;
+            }
+        }
+        Clause::Merge(m) => {
+            for binding in rows.iter_mut() {
+                exec_merge(conn, graph, graph_id, m, binding, params, options)?;
+            }
+        }
+        Clause::Set(s) => {
+            for binding in rows.iter() {
+                exec_set(conn, graph, graph_id, s, binding, params)?;
+            }
+        }
+        Clause::Remove(r) => {
+            for binding in rows.iter() {
+                exec_remove(conn, graph_id, r, binding)?;
+            }
+        }
+        Clause::Delete(d) => {
+            for binding in rows.iter() {
+                exec_delete(conn, graph_id, d, binding)?;
+            }
+        }
+        Clause::Foreach(fe) => {
+            for binding in rows.iter() {
+                exec_foreach(conn, graph, graph_id, fe, binding, params, options)?;
+            }
+        }
+        other => {
+            return Err(Error::not_supported(format!(
+                "clause `{other:?}` not yet supported inside mutation pipeline"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn exec_foreach(
+    conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
+    graph_id: i64,
+    clause: &ForeachClause,
+    outer_binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
+    options: LowerOptions,
+) -> Result<()> {
+    let items = eval_list_expr(
+        conn,
+        graph,
+        graph_id,
+        &clause.list.value,
+        outer_binding,
+        params,
+    )?;
+    for item in items {
+        let mut inner_rows = vec![outer_binding.clone()];
+        inner_rows[0].insert(clause.variable.value.clone(), BoundValue::Scalar(item));
+        for body_clause in &clause.body {
+            exec_clause(
+                conn,
+                graph,
+                graph_id,
+                &body_clause.value,
+                &mut inner_rows,
+                params,
+                options,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn eval_mutation_with(
+    conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
+    graph_id: i64,
+    with_proj: &ProjectionClause,
+    incoming: &[HashMap<String, BoundValue>],
+    params: &Parameters,
+    _options: LowerOptions,
+) -> Result<Vec<HashMap<String, BoundValue>>> {
+    let mut out = Vec::with_capacity(incoming.len());
+    for binding in incoming {
+        let mut next = HashMap::new();
+        for (idx, item) in with_proj.items.iter().enumerate() {
+            match item {
+                turso_graph_cypher::ProjectionItem::All(_) => {
+                    next.extend(binding.clone());
+                }
+                turso_graph_cypher::ProjectionItem::Expression { expression, alias } => {
+                    let key =
+                        alias.as_ref().map(|a| a.value.clone()).unwrap_or_else(
+                            || match &expression.value {
+                                Expression::Variable(v) => v.clone(),
+                                _ => format!("c{idx}"),
+                            },
+                        );
+                    if let Expression::Variable(v) = &expression.value {
+                        if let Some(existing) = binding.get(v) {
+                            next.insert(key, existing.clone());
+                            continue;
+                        }
+                    }
+                    let val = eval_scalar_expr(
+                        conn,
+                        graph,
+                        graph_id,
+                        &expression.value,
+                        binding,
+                        params,
+                    )?;
+                    next.insert(key, BoundValue::Scalar(val));
+                }
+            }
+        }
+        if let Some(pred) = &with_proj.predicate {
+            let cond = eval_scalar_expr(conn, graph, graph_id, &pred.value, &next, params)?;
+            if !value_is_truthy(&cond) {
+                continue;
+            }
+        }
+        out.push(next);
+    }
+    if let Some(skip_expr) = &with_proj.skip {
+        let skip_v = eval_scalar_expr(
+            conn,
+            graph,
+            graph_id,
+            &skip_expr.value,
+            &HashMap::new(),
+            params,
+        )?;
+        if let Value::Numeric(Numeric::Integer(n)) = skip_v {
+            let skip_n = usize::try_from(n.max(0)).unwrap_or(0);
+            if skip_n >= out.len() {
+                out.clear();
+            } else {
+                out.drain(..skip_n);
+            }
+        }
+    }
+    if let Some(limit_expr) = &with_proj.limit {
+        let limit_v = eval_scalar_expr(
+            conn,
+            graph,
+            graph_id,
+            &limit_expr.value,
+            &HashMap::new(),
+            params,
+        )?;
+        if let Value::Numeric(Numeric::Integer(n)) = limit_v {
+            out.truncate(usize::try_from(n.max(0)).unwrap_or(0));
+        }
+    }
+    Ok(out)
 }
 
 fn match_binding_rows(
     conn: &Arc<Connection>,
     graph: &RegisteredGraph,
     clause: &MatchClause,
-    incoming: &[HashMap<String, BoundEntity>],
+    incoming: &[HashMap<String, BoundValue>],
+    params: &Parameters,
     options: LowerOptions,
-) -> Result<Vec<HashMap<String, BoundEntity>>> {
-    // Collect variable names bound by this MATCH clause (nodes and edges).
+) -> Result<Vec<HashMap<String, BoundValue>>> {
     let mut target_vars: Vec<(String, bool)> = Vec::new();
     for elem in &clause.paths.elements {
-        if let PatternElement::Path(path) = elem {
-            collect_path_vars(path, &mut target_vars);
+        match elem {
+            PatternElement::Path(path) => collect_path_vars(path, &mut target_vars),
+            PatternElement::Roles(roles) => collect_role_vars(roles, &mut target_vars),
         }
     }
     if target_vars.is_empty() {
@@ -142,29 +316,36 @@ fn match_binding_rows(
         unions: Vec::new(),
         span: clause.paths.span,
     };
-    let select = crate::lower::read::lower_query(graph, &synthetic_query, options)?;
-    let mut stmt = conn.prepare_ast_stmt(ast::Stmt::Select(select))?;
+    let compiled = crate::lower::read::lower_query(graph, &synthetic_query, options)?;
+    let mut stmt = conn.prepare_ast_stmt(ast::Stmt::Select(compiled.select))?;
+    bind_query_params(&mut stmt, &compiled.param_order, params)?;
     let matched_rows = stmt.run_collect_rows()?;
 
     let mut out = Vec::new();
     for base in incoming {
+        let mut matched_any = false;
         for row in &matched_rows {
             let mut merged = base.clone();
             let mut compatible = true;
             for ((var_name, is_edge), value) in target_vars.iter().zip(row.iter()) {
-                let Value::Numeric(Numeric::Integer(id)) = value else {
-                    compatible = false;
-                    break;
-                };
-                let entity = if *is_edge {
-                    BoundEntity::Edge(*id)
-                } else {
-                    BoundEntity::Node(*id)
+                let entity = match value {
+                    Value::Numeric(Numeric::Integer(id)) => {
+                        if *is_edge {
+                            BoundValue::Edge(*id)
+                        } else {
+                            BoundValue::Node(*id)
+                        }
+                    }
+                    Value::Null if clause.optional => BoundValue::Scalar(Value::Null),
+                    _ => {
+                        compatible = false;
+                        break;
+                    }
                 };
                 if let Some(existing) = merged.get(var_name) {
-                    let same = match (existing, entity) {
-                        (BoundEntity::Node(a), BoundEntity::Node(b))
-                        | (BoundEntity::Edge(a), BoundEntity::Edge(b)) => *a == b,
+                    let same = match (existing, &entity) {
+                        (BoundValue::Node(a), BoundValue::Node(b))
+                        | (BoundValue::Edge(a), BoundValue::Edge(b)) => a == b,
                         _ => false,
                     };
                     if !same {
@@ -176,8 +357,18 @@ fn match_binding_rows(
                 }
             }
             if compatible {
+                matched_any = true;
                 out.push(merged);
             }
+        }
+        if !matched_any && clause.optional {
+            let mut padded = base.clone();
+            for (var_name, _) in &target_vars {
+                padded
+                    .entry(var_name.clone())
+                    .or_insert(BoundValue::Scalar(Value::Null));
+            }
+            out.push(padded);
         }
     }
     Ok(out)
@@ -185,17 +376,19 @@ fn match_binding_rows(
 
 fn exec_create(
     conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
     graph_id: i64,
     clause: &CreateClause,
-    binding: &mut HashMap<String, BoundEntity>,
+    binding: &mut HashMap<String, BoundValue>,
+    params: &Parameters,
 ) -> Result<()> {
     for elem in &clause.paths.elements {
         match elem {
-            PatternElement::Path(path) => create_path(conn, graph_id, path, binding)?,
-            PatternElement::Roles(_) => {
-                return Err(Error::not_supported(
-                    "n-ary role CREATE is not yet implemented",
-                ));
+            PatternElement::Path(path) => {
+                create_path(conn, graph, graph_id, path, binding, params)?
+            }
+            PatternElement::Roles(roles) => {
+                create_role_relation(conn, graph, graph_id, roles, binding, params)?;
             }
         }
     }
@@ -204,40 +397,107 @@ fn exec_create(
 
 fn create_path(
     conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
     graph_id: i64,
     path: &PathPattern,
-    binding: &mut HashMap<String, BoundEntity>,
+    binding: &mut HashMap<String, BoundValue>,
+    params: &Parameters,
 ) -> Result<()> {
-    let mut prev_id = ensure_node_for_create(conn, graph_id, &path.start, binding)?;
+    let mut prev_id = ensure_node_for_create(conn, graph, graph_id, &path.start, binding, params)?;
     for (rel, next_pat) in &path.steps {
-        let next_id = ensure_node_for_create(conn, graph_id, next_pat, binding)?;
+        let next_id = ensure_node_for_create(conn, graph, graph_id, next_pat, binding, params)?;
         let (src, dst) = match rel.direction {
             Direction::Outgoing | Direction::Both => (prev_id, next_id),
             Direction::Incoming => (next_id, prev_id),
         };
-        let edge_id = insert_owned_edge(conn, graph_id, rel, src, dst)?;
+        let edge_id = insert_owned_edge(conn, graph, graph_id, rel, src, dst, binding, params)?;
         if let Some(var) = &rel.variable {
-            binding.insert(var.value.clone(), BoundEntity::Edge(edge_id));
+            binding.insert(var.value.clone(), BoundValue::Edge(edge_id));
         }
         prev_id = next_id;
     }
     Ok(())
 }
 
+fn create_role_relation(
+    conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
+    graph_id: i64,
+    roles: &RolePattern,
+    binding: &mut HashMap<String, BoundValue>,
+    params: &Parameters,
+) -> Result<()> {
+    ensure_owned_roles_table(conn, graph_id)?;
+    let rel_type = roles
+        .types
+        .first()
+        .map(|t| t.value.clone())
+        .ok_or_else(|| Error::catalog("CREATE role relation requires a relationship type"))?;
+    let mut resolved_roles = Vec::with_capacity(roles.roles.len());
+    for arg in &roles.roles {
+        let nid =
+            resolve_role_player_id(conn, graph, graph_id, &arg.player.value, binding, params)?;
+        resolved_roles.push((arg.name.value.clone(), nid));
+    }
+    let src = resolved_roles.first().map(|(_, id)| *id).unwrap_or(0);
+    let dst = resolved_roles.get(1).map(|(_, id)| *id).unwrap_or(src);
+
+    let edge_id = next_id(conn)?;
+    let edges_tbl = owned_edges_table(graph_id);
+    let roles_tbl = owned_roles_table(graph_id);
+    let props_json = properties_to_json(conn, graph, graph_id, &roles.properties, binding, params)?;
+
+    let mut ins = conn.prepare_internal(format!(
+        "INSERT INTO {edges_tbl} (id, type, src, dst, props) VALUES (?1, ?2, ?3, ?4, jsonb(?5))"
+    ))?;
+    ins.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(edge_id))?;
+    ins.bind_at(
+        NonZeroUsize::new(2).expect("2"),
+        Value::build_text(rel_type),
+    )?;
+    ins.bind_at(NonZeroUsize::new(3).expect("3"), Value::from_i64(src))?;
+    ins.bind_at(NonZeroUsize::new(4).expect("4"), Value::from_i64(dst))?;
+    ins.bind_at(
+        NonZeroUsize::new(5).expect("5"),
+        Value::build_text(props_json),
+    )?;
+    ins.run_ignore_rows()?;
+
+    for (role_name, nid) in resolved_roles {
+        let mut ins_r = conn.prepare_internal(format!(
+            "INSERT OR IGNORE INTO {roles_tbl} (eid, role, nid) VALUES (?1, ?2, ?3)"
+        ))?;
+        ins_r.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(edge_id))?;
+        ins_r.bind_at(
+            NonZeroUsize::new(2).expect("2"),
+            Value::build_text(role_name),
+        )?;
+        ins_r.bind_at(NonZeroUsize::new(3).expect("3"), Value::from_i64(nid))?;
+        ins_r.run_ignore_rows()?;
+    }
+
+    if let Some(var) = &roles.variable {
+        binding.insert(var.value.clone(), BoundValue::Edge(edge_id));
+    }
+    Ok(())
+}
+
 fn ensure_node_for_create(
     conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
     graph_id: i64,
     pat: &NodePattern,
-    binding: &mut HashMap<String, BoundEntity>,
+    binding: &mut HashMap<String, BoundValue>,
+    params: &Parameters,
 ) -> Result<i64> {
     if let Some(var) = &pat.variable {
-        if let Some(BoundEntity::Node(existing_id)) = binding.get(&var.value) {
+        if let Some(BoundValue::Node(existing_id)) = binding.get(&var.value) {
             return Ok(*existing_id);
         }
     }
-    let id = insert_owned_node(conn, graph_id, pat)?;
+    let id = insert_owned_node(conn, graph, graph_id, pat, binding, params)?;
     if let Some(var) = &pat.variable {
-        binding.insert(var.value.clone(), BoundEntity::Node(id));
+        binding.insert(var.value.clone(), BoundValue::Node(id));
     }
     Ok(id)
 }
@@ -247,17 +507,15 @@ fn exec_merge(
     graph: &RegisteredGraph,
     graph_id: i64,
     clause: &MergeClause,
-    binding: &mut HashMap<String, BoundEntity>,
+    binding: &mut HashMap<String, BoundValue>,
+    params: &Parameters,
     options: LowerOptions,
 ) -> Result<()> {
-    let PatternElement::Path(path) = &clause.path else {
-        return Err(Error::not_supported("n-ary MERGE is not yet implemented"));
-    };
     let probe_match = MatchClause {
         optional: false,
         paths: turso_graph_cypher::Pattern {
-            elements: vec![PatternElement::Path(path.clone())],
-            span: path.span,
+            elements: vec![clause.path.clone()],
+            span: clause.path.span(),
         },
         predicate: None,
     };
@@ -266,17 +524,25 @@ fn exec_merge(
         graph,
         &probe_match,
         std::slice::from_ref(binding),
+        params,
         options,
     )?;
     if let Some(found) = existing.into_iter().next() {
         *binding = found;
         if !clause.on_match.is_empty() {
-            exec_set_items(conn, graph_id, &clause.on_match, binding)?;
+            exec_set_items(conn, graph, graph_id, &clause.on_match, binding, params)?;
         }
     } else {
-        create_path(conn, graph_id, path, binding)?;
+        match &clause.path {
+            PatternElement::Path(path) => {
+                create_path(conn, graph, graph_id, path, binding, params)?
+            }
+            PatternElement::Roles(roles) => {
+                create_role_relation(conn, graph, graph_id, roles, binding, params)?;
+            }
+        }
         if !clause.on_create.is_empty() {
-            exec_set_items(conn, graph_id, &clause.on_create, binding)?;
+            exec_set_items(conn, graph, graph_id, &clause.on_create, binding, params)?;
         }
     }
     Ok(())
@@ -284,18 +550,22 @@ fn exec_merge(
 
 fn exec_set(
     conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
     graph_id: i64,
     clause: &SetClause,
-    binding: &HashMap<String, BoundEntity>,
+    binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
 ) -> Result<()> {
-    exec_set_items(conn, graph_id, &clause.items, binding)
+    exec_set_items(conn, graph, graph_id, &clause.items, binding, params)
 }
 
 fn exec_set_items(
     conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
     graph_id: i64,
     items: &[SetItem],
-    binding: &HashMap<String, BoundEntity>,
+    binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
 ) -> Result<()> {
     let nodes = owned_nodes_table(graph_id);
     let labels = owned_labels_table(graph_id);
@@ -304,41 +574,57 @@ fn exec_set_items(
     for item in items {
         match item {
             SetItem::Property { target, value } => {
-                let entity = binding
-                    .get(&target.variable.value)
-                    .copied()
-                    .ok_or_else(|| {
-                        Error::catalog(format!(
-                            "unbound variable `{}` in SET",
-                            target.variable.value
-                        ))
-                    })?;
-                let (table, entity_id) = match entity {
-                    BoundEntity::Node(id) => (&nodes, id),
-                    BoundEntity::Edge(id) => (&edges, id),
+                let Some(entity) = binding.get(&target.variable.value) else {
+                    return Err(Error::catalog(format!(
+                        "unbound variable `{}` in SET",
+                        target.variable.value
+                    )));
                 };
-                let val_sql_val = eval_scalar_expr(conn, graph_id, &value.value, binding)?;
+                let (table, entity_id) = match entity {
+                    BoundValue::Node(id) => (&nodes, *id),
+                    BoundValue::Edge(id) => (&edges, *id),
+                    BoundValue::Scalar(Value::Null) => continue,
+                    BoundValue::Scalar(_) => {
+                        return Err(Error::catalog(format!(
+                            "variable `{}` is not a node or edge in SET",
+                            target.variable.value
+                        )));
+                    }
+                };
+                let val_sql_val =
+                    eval_scalar_expr(conn, graph, graph_id, &value.value, binding, params)?;
                 let path = format!("$.{}", target.property.value);
-                let mut stmt = conn.prepare_internal(format!(
-                    "UPDATE {table} SET props = jsonb_set(props, ?1, ?2) WHERE id = ?3"
-                ))?;
-                stmt.bind_at(NonZeroUsize::new(1).expect("1"), Value::build_text(path))?;
-                stmt.bind_at(NonZeroUsize::new(2).expect("2"), val_sql_val)?;
-                stmt.bind_at(NonZeroUsize::new(3).expect("3"), Value::from_i64(entity_id))?;
-                stmt.run_ignore_rows()?;
+                if matches!(val_sql_val, Value::Null) {
+                    let mut stmt = conn.prepare_internal(format!(
+                        "UPDATE {table} SET props = jsonb_remove(props, ?1) WHERE id = ?2"
+                    ))?;
+                    stmt.bind_at(NonZeroUsize::new(1).expect("1"), Value::build_text(path))?;
+                    stmt.bind_at(NonZeroUsize::new(2).expect("2"), Value::from_i64(entity_id))?;
+                    stmt.run_ignore_rows()?;
+                } else {
+                    let mut stmt = conn.prepare_internal(format!(
+                        "UPDATE {table} SET props = jsonb_set(props, ?1, ?2) WHERE id = ?3"
+                    ))?;
+                    stmt.bind_at(NonZeroUsize::new(1).expect("1"), Value::build_text(path))?;
+                    stmt.bind_at(NonZeroUsize::new(2).expect("2"), val_sql_val)?;
+                    stmt.bind_at(NonZeroUsize::new(3).expect("3"), Value::from_i64(entity_id))?;
+                    stmt.run_ignore_rows()?;
+                }
             }
             SetItem::Labels {
                 variable,
                 labels: new_labels,
             } => {
-                let Some(BoundEntity::Node(node_id)) = binding.get(&variable.value).copied() else {
-                    return Err(Error::catalog(format!(
-                        "SET labels requires bound node `{}`",
-                        variable.value
-                    )));
+                let node_id = match binding.get(&variable.value) {
+                    Some(BoundValue::Node(id)) => *id,
+                    Some(BoundValue::Scalar(Value::Null)) => continue,
+                    _ => {
+                        return Err(Error::catalog(format!(
+                            "SET labels requires bound node `{}`",
+                            variable.value
+                        )));
+                    }
                 };
-                // Insert into inverted label table (ignoring duplicates) and
-                // rebuild the JSONB labels array on the node row.
                 for lbl in new_labels {
                     let mut ins = conn.prepare_internal(format!(
                         "INSERT OR IGNORE INTO {labels} (label, nid) VALUES (?1, ?2)"
@@ -351,7 +637,7 @@ fn exec_set_items(
                     ins.run_ignore_rows()?;
                 }
                 let mut upd = conn.prepare_internal(format!(
-                    "UPDATE {nodes} SET labels = jsonb((SELECT json_group_array(label) \
+                    "UPDATE {nodes} SET labels = jsonb((SELECT coalesce(json_group_array(label), '[]') \
                      FROM (SELECT label FROM {labels} WHERE nid = ?1 ORDER BY label))) \
                      WHERE id = ?1"
                 ))?;
@@ -359,14 +645,18 @@ fn exec_set_items(
                 upd.run_ignore_rows()?;
             }
             SetItem::ReplaceEntity { variable, value } => {
-                let entity = binding.get(&variable.value).copied().ok_or_else(|| {
-                    Error::catalog(format!("unbound variable `{}` in SET =", variable.value))
-                })?;
-                let (table, entity_id) = match entity {
-                    BoundEntity::Node(id) => (&nodes, id),
-                    BoundEntity::Edge(id) => (&edges, id),
+                let (table, entity_id) = match binding.get(&variable.value) {
+                    Some(BoundValue::Node(id)) => (&nodes, *id),
+                    Some(BoundValue::Edge(id)) => (&edges, *id),
+                    Some(BoundValue::Scalar(Value::Null)) => continue,
+                    _ => {
+                        return Err(Error::catalog(format!(
+                            "unbound variable `{}` in SET =",
+                            variable.value
+                        )));
+                    }
                 };
-                let map_json = eval_map_json(conn, graph_id, &value.value, binding)?;
+                let map_json = eval_map_json(conn, graph, graph_id, &value.value, binding, params)?;
                 let mut stmt = conn.prepare_internal(format!(
                     "UPDATE {table} SET props = jsonb(?1) WHERE id = ?2"
                 ))?;
@@ -378,14 +668,18 @@ fn exec_set_items(
                 stmt.run_ignore_rows()?;
             }
             SetItem::MergeEntity { variable, value } => {
-                let entity = binding.get(&variable.value).copied().ok_or_else(|| {
-                    Error::catalog(format!("unbound variable `{}` in SET +=", variable.value))
-                })?;
-                let (table, entity_id) = match entity {
-                    BoundEntity::Node(id) => (&nodes, id),
-                    BoundEntity::Edge(id) => (&edges, id),
+                let (table, entity_id) = match binding.get(&variable.value) {
+                    Some(BoundValue::Node(id)) => (&nodes, *id),
+                    Some(BoundValue::Edge(id)) => (&edges, *id),
+                    Some(BoundValue::Scalar(Value::Null)) => continue,
+                    _ => {
+                        return Err(Error::catalog(format!(
+                            "unbound variable `{}` in SET +=",
+                            variable.value
+                        )));
+                    }
                 };
-                let map_json = eval_map_json(conn, graph_id, &value.value, binding)?;
+                let map_json = eval_map_json(conn, graph, graph_id, &value.value, binding, params)?;
                 let mut stmt = conn.prepare_internal(format!(
                     "UPDATE {table} SET props = jsonb_patch(props, jsonb(?1)) WHERE id = ?2"
                 ))?;
@@ -396,8 +690,47 @@ fn exec_set_items(
                 stmt.bind_at(NonZeroUsize::new(2).expect("2"), Value::from_i64(entity_id))?;
                 stmt.run_ignore_rows()?;
             }
-            SetItem::Roles { .. } => {
-                return Err(Error::not_supported("SET roles is not yet implemented"));
+            SetItem::Roles {
+                relation, roles, ..
+            } => {
+                let Some(BoundValue::Edge(edge_id)) = binding.get(&relation.value) else {
+                    return Err(Error::catalog(format!(
+                        "SET roles requires bound relationship `{}`",
+                        relation.value
+                    )));
+                };
+                ensure_owned_roles_table(conn, graph_id)?;
+                let roles_tbl = owned_roles_table(graph_id);
+                for arg in roles {
+                    let nid = resolve_role_player_id(
+                        conn,
+                        graph,
+                        graph_id,
+                        &arg.player.value,
+                        binding,
+                        params,
+                    )?;
+                    let mut del = conn.prepare_internal(format!(
+                        "DELETE FROM {roles_tbl} WHERE eid = ?1 AND role = ?2"
+                    ))?;
+                    del.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*edge_id))?;
+                    del.bind_at(
+                        NonZeroUsize::new(2).expect("2"),
+                        Value::build_text(arg.name.value.clone()),
+                    )?;
+                    del.run_ignore_rows()?;
+
+                    let mut ins = conn.prepare_internal(format!(
+                        "INSERT INTO {roles_tbl} (eid, role, nid) VALUES (?1, ?2, ?3)"
+                    ))?;
+                    ins.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*edge_id))?;
+                    ins.bind_at(
+                        NonZeroUsize::new(2).expect("2"),
+                        Value::build_text(arg.name.value.clone()),
+                    )?;
+                    ins.bind_at(NonZeroUsize::new(3).expect("3"), Value::from_i64(nid))?;
+                    ins.run_ignore_rows()?;
+                }
             }
         }
     }
@@ -408,23 +741,21 @@ fn exec_remove(
     conn: &Arc<Connection>,
     graph_id: i64,
     clause: &RemoveClause,
-    binding: &HashMap<String, BoundEntity>,
+    binding: &HashMap<String, BoundValue>,
 ) -> Result<()> {
     let nodes = owned_nodes_table(graph_id);
     let edges = owned_edges_table(graph_id);
     for target in &clause.items {
-        let entity = binding
-            .get(&target.variable.value)
-            .copied()
-            .ok_or_else(|| {
-                Error::catalog(format!(
+        let (table, entity_id) = match binding.get(&target.variable.value) {
+            Some(BoundValue::Node(id)) => (&nodes, *id),
+            Some(BoundValue::Edge(id)) => (&edges, *id),
+            Some(BoundValue::Scalar(Value::Null)) => continue,
+            _ => {
+                return Err(Error::catalog(format!(
                     "unbound variable `{}` in REMOVE",
                     target.variable.value
-                ))
-            })?;
-        let (table, entity_id) = match entity {
-            BoundEntity::Node(id) => (&nodes, id),
-            BoundEntity::Edge(id) => (&edges, id),
+                )));
+            }
         };
         let path = format!("$.{}", target.property.value);
         let mut stmt = conn.prepare_internal(format!(
@@ -441,36 +772,55 @@ fn exec_delete(
     conn: &Arc<Connection>,
     graph_id: i64,
     clause: &DeleteClause,
-    binding: &HashMap<String, BoundEntity>,
+    binding: &HashMap<String, BoundValue>,
 ) -> Result<()> {
     let nodes = owned_nodes_table(graph_id);
     let labels = owned_labels_table(graph_id);
     let edges = owned_edges_table(graph_id);
+    let roles_tbl = owned_roles_table(graph_id);
+    let has_roles_tbl = conn
+        .current_schema()
+        .get_btree_table(NamespaceId::ROOT, &roles_tbl)
+        .is_some();
 
     for var in &clause.variables {
-        let Some(entity) = binding.get(&var.value).copied() else {
+        let Some(entity) = binding.get(&var.value) else {
             continue;
         };
         match entity {
-            BoundEntity::Edge(edge_id) => {
+            BoundValue::Scalar(_) => {}
+            BoundValue::Edge(edge_id) => {
+                if has_roles_tbl {
+                    let mut del_r =
+                        conn.prepare_internal(format!("DELETE FROM {roles_tbl} WHERE eid = ?1"))?;
+                    del_r.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*edge_id))?;
+                    del_r.run_ignore_rows()?;
+                }
                 let mut del =
                     conn.prepare_internal(format!("DELETE FROM {edges} WHERE id = ?1"))?;
-                del.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(edge_id))?;
+                del.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*edge_id))?;
                 del.run_ignore_rows()?;
             }
-            BoundEntity::Node(node_id) => {
+            BoundValue::Node(node_id) => {
                 if clause.detach {
+                    if has_roles_tbl {
+                        let mut del_r = conn
+                            .prepare_internal(format!("DELETE FROM {roles_tbl} WHERE nid = ?1"))?;
+                        del_r
+                            .bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*node_id))?;
+                        del_r.run_ignore_rows()?;
+                    }
                     let mut del_edges = conn.prepare_internal(format!(
                         "DELETE FROM {edges} WHERE src = ?1 OR dst = ?1"
                     ))?;
                     del_edges
-                        .bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(node_id))?;
+                        .bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*node_id))?;
                     del_edges.run_ignore_rows()?;
                 } else {
                     let mut check = conn.prepare_internal(format!(
                         "SELECT 1 FROM {edges} WHERE src = ?1 OR dst = ?1 LIMIT 1"
                     ))?;
-                    check.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(node_id))?;
+                    check.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*node_id))?;
                     if !check.run_collect_rows()?.is_empty() {
                         return Err(Error::cypher(
                             crate::error::STATUS_CONSTRAINT_VIOLATION,
@@ -482,12 +832,12 @@ fn exec_delete(
                 }
                 let mut del_lbl =
                     conn.prepare_internal(format!("DELETE FROM {labels} WHERE nid = ?1"))?;
-                del_lbl.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(node_id))?;
+                del_lbl.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*node_id))?;
                 del_lbl.run_ignore_rows()?;
 
                 let mut del_node =
                     conn.prepare_internal(format!("DELETE FROM {nodes} WHERE id = ?1"))?;
-                del_node.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(node_id))?;
+                del_node.bind_at(NonZeroUsize::new(1).expect("1"), Value::from_i64(*node_id))?;
                 del_node.run_ignore_rows()?;
             }
         }
@@ -500,9 +850,11 @@ fn exec_delete(
 /// aggregations run in the core engine rather than in Rust.
 fn eval_mutation_return(
     conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
     graph_id: i64,
     proj: &ProjectionClause,
-    bindings: &[HashMap<String, BoundEntity>],
+    bindings: &[HashMap<String, BoundValue>],
+    params: &Parameters,
     options: LowerOptions,
 ) -> Result<Vec<Vec<Value>>> {
     if bindings.is_empty() {
@@ -511,11 +863,17 @@ fn eval_mutation_return(
     let nodes_tbl = owned_nodes_table(graph_id);
     let edges_tbl = owned_edges_table(graph_id);
 
-    // Build one UNION ALL of per-row SELECTs wrapped in a subquery so outer
-    // DISTINCT / GROUP BY / ORDER BY / SKIP / LIMIT execute natively in VDBE.
     let mut row_selects = Vec::with_capacity(bindings.len());
+    let mut shared_params = HashMap::new();
+    let mut shared_param_order = Vec::new();
+    let mut alias_seq = 0usize;
+
     for binding in bindings {
-        let mut scope = ExprScope::new(options);
+        let mut scope = ExprScope::new(options, Some(graph));
+        scope.params = std::mem::take(&mut shared_params);
+        scope.param_order = std::mem::take(&mut shared_param_order);
+        scope.alias_seq = alias_seq;
+
         let mut base = None;
         let mut joins = Vec::new();
         let mut conds = Vec::new();
@@ -526,13 +884,10 @@ fn eval_mutation_return(
         for (idx, (var_name, entity)) in sorted_vars.into_iter().enumerate() {
             let alias = format!("_m{idx}");
             match entity {
-                BoundEntity::Node(node_id) => {
+                BoundValue::Node(node_id) => {
                     scope.vars.insert(
                         var_name.clone(),
-                        VarBinding::OwnedNode {
-                            alias: alias.clone(),
-                            graph_id,
-                        },
+                        VarBinding::owned_node_table(alias.clone(), graph_id),
                     );
                     let tbl = table_ref(&nodes_tbl, Some(&alias));
                     let eq = bin(qual(&alias, "id"), ast::Operator::Equals, lit_int(*node_id));
@@ -543,12 +898,10 @@ fn eval_mutation_return(
                         joins.push(crate::lower::ast_builder::join_inner(tbl, Some(eq)));
                     }
                 }
-                BoundEntity::Edge(edge_id) => {
+                BoundValue::Edge(edge_id) => {
                     scope.vars.insert(
                         var_name.clone(),
-                        VarBinding::OwnedEdge {
-                            alias: alias.clone(),
-                        },
+                        VarBinding::owned_edge_table(alias.clone()),
                     );
                     let tbl = table_ref(&edges_tbl, Some(&alias));
                     let eq = bin(qual(&alias, "id"), ast::Operator::Equals, lit_int(*edge_id));
@@ -558,6 +911,14 @@ fn eval_mutation_return(
                     } else {
                         joins.push(crate::lower::ast_builder::join_inner(tbl, Some(eq)));
                     }
+                }
+                BoundValue::Scalar(val) => {
+                    scope.vars.insert(
+                        var_name.clone(),
+                        VarBinding::Scalar {
+                            expr: core_value_to_ast_expr(val),
+                        },
+                    );
                 }
             }
         }
@@ -574,14 +935,20 @@ fn eval_mutation_return(
                     cols.push(result_col(lowered, Some(&col_name)));
                 }
                 turso_graph_cypher::ProjectionItem::All(_) => {
-                    for var_name in binding.keys() {
+                    let mut names = binding.keys().cloned().collect::<Vec<_>>();
+                    names.sort();
+                    for var_name in names {
                         let lowered =
                             lower_expr(&Expression::Variable(var_name.clone()), &mut scope)?;
-                        cols.push(result_col(lowered, Some(var_name)));
+                        cols.push(result_col(lowered, Some(&var_name)));
                     }
                 }
             }
         }
+
+        shared_params = scope.params;
+        shared_param_order = scope.param_order;
+        alias_seq = scope.alias_seq;
 
         let from = base.map(|select| ast::FromClause { select, joins });
         row_selects.push(one_select(false, cols, from, and_all(conds), None));
@@ -620,10 +987,36 @@ fn eval_mutation_return(
     let final_select = if !needs_outer {
         inner
     } else {
-        let mut scope = ExprScope::new(options);
+        let mut scope = ExprScope::new(options, Some(graph));
+        scope.params = shared_params;
+        scope.param_order = shared_param_order;
         let mut order_by = Vec::new();
         for sort in &proj.order_by {
-            let expr = lower_expr(&sort.expression.value, &mut scope)?;
+            let matched_col = proj.items.iter().enumerate().find_map(|(idx, item)| {
+                let turso_graph_cypher::ProjectionItem::Expression { expression, alias } = item
+                else {
+                    return None;
+                };
+                let col_name = alias
+                    .as_ref()
+                    .map(|a| a.value.clone())
+                    .unwrap_or_else(|| format!("c{idx}"));
+                let matches_alias = matches!(
+                    &sort.expression.value,
+                    Expression::Variable(v) if alias.as_ref().is_some_and(|a| a.value == *v)
+                );
+                if matches_alias
+                    || exprs_structurally_equal(&expression.value, &sort.expression.value)
+                {
+                    Some(col_name)
+                } else {
+                    None
+                }
+            });
+            let expr = match matched_col {
+                Some(col_name) => qual("_ret", &col_name),
+                None => lower_expr(&sort.expression.value, &mut scope)?,
+            };
             order_by.push(sorted_col(expr, sort.descending));
         }
         let limit = match (&proj.limit, &proj.skip) {
@@ -641,6 +1034,7 @@ fn eval_mutation_return(
             }),
             (None, None) => None,
         };
+        shared_param_order = scope.param_order;
         select_from_one(
             None,
             one_select(
@@ -663,10 +1057,18 @@ fn eval_mutation_return(
     };
 
     let mut stmt = conn.prepare_ast_stmt(ast::Stmt::Select(final_select))?;
+    bind_query_params(&mut stmt, &shared_param_order, params)?;
     Ok(stmt.run_collect_rows()?)
 }
 
-fn insert_owned_node(conn: &Arc<Connection>, graph_id: i64, pat: &NodePattern) -> Result<i64> {
+fn insert_owned_node(
+    conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
+    graph_id: i64,
+    pat: &NodePattern,
+    binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
+) -> Result<i64> {
     let id = next_id(conn)?;
     let nodes = owned_nodes_table(graph_id);
     let labels_tbl = owned_labels_table(graph_id);
@@ -679,7 +1081,7 @@ fn insert_owned_node(conn: &Arc<Connection>, graph_id: i64, pat: &NodePattern) -
     label_names.sort();
     label_names.dedup();
     let labels_json = serde_json::to_string(&label_names).unwrap_or_else(|_| "[]".to_owned());
-    let props_json = properties_to_json(&pat.properties)?;
+    let props_json = properties_to_json(conn, graph, graph_id, &pat.properties, binding, params)?;
 
     let mut ins = conn.prepare_internal(format!(
         "INSERT INTO {nodes} (id, labels, props) VALUES (?1, jsonb(?2), jsonb(?3))"
@@ -709,12 +1111,19 @@ fn insert_owned_node(conn: &Arc<Connection>, graph_id: i64, pat: &NodePattern) -
     Ok(id)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal owned edge insertion helper"
+)]
 fn insert_owned_edge(
     conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
     graph_id: i64,
     rel: &RelationshipPattern,
     src: i64,
     dst: i64,
+    binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
 ) -> Result<i64> {
     let rel_type = rel
         .types
@@ -723,7 +1132,7 @@ fn insert_owned_edge(
         .ok_or_else(|| Error::catalog("CREATE relationship requires a relationship type"))?;
     let id = next_id(conn)?;
     let edges = owned_edges_table(graph_id);
-    let props_json = properties_to_json(&rel.properties)?;
+    let props_json = properties_to_json(conn, graph, graph_id, &rel.properties, binding, params)?;
 
     let mut ins = conn.prepare_internal(format!(
         "INSERT INTO {edges} (id, type, src, dst, props) VALUES (?1, ?2, ?3, ?4, jsonb(?5))"
@@ -743,10 +1152,73 @@ fn insert_owned_edge(
     Ok(id)
 }
 
-fn properties_to_json(properties: &[(Spanned<String>, Spanned<Expression>)]) -> Result<String> {
+fn ensure_owned_roles_table(conn: &Arc<Connection>, graph_id: i64) -> Result<()> {
+    let roles_tbl = owned_roles_table(graph_id);
+    if conn
+        .current_schema()
+        .get_btree_table(NamespaceId::ROOT, &roles_tbl)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let ddl = format!(
+        "CREATE TABLE {roles_tbl} (\
+            eid INTEGER NOT NULL, \
+            role TEXT NOT NULL, \
+            nid INTEGER NOT NULL, \
+            PRIMARY KEY (eid, role, nid)\
+        )"
+    );
+    let mut s1 = conn.prepare_engine_schema_statement(&ddl)?;
+    s1.run_ignore_rows()?;
+    let idx = format!("CREATE INDEX {INTERNAL_PREFIX}ri{graph_id} ON {roles_tbl} (role, nid, eid)");
+    let mut s2 = conn.prepare_engine_schema_statement(&idx)?;
+    s2.run_ignore_rows()?;
+    Ok(())
+}
+
+fn resolve_role_player_id(
+    conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
+    graph_id: i64,
+    player: &Expression,
+    binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
+) -> Result<i64> {
+    if let Expression::Variable(v) = player {
+        if let Some(BoundValue::Node(id)) = binding.get(v) {
+            return Ok(*id);
+        }
+    }
+    let val = eval_scalar_expr(conn, graph, graph_id, player, binding, params)?;
+    match val {
+        Value::Numeric(Numeric::Integer(id)) => Ok(id),
+        _ => Err(Error::catalog(
+            "role player expression must resolve to a node id",
+        )),
+    }
+}
+
+fn properties_to_json(
+    conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
+    graph_id: i64,
+    properties: &[(Spanned<String>, Spanned<Expression>)],
+    binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
+) -> Result<String> {
     let mut map = JsonMap::new();
     for (k, v) in properties {
-        map.insert(k.value.clone(), expr_to_json(&v.value)?);
+        let jval = match expr_to_json(&v.value) {
+            Ok(j) => j,
+            Err(_) => {
+                let val = eval_scalar_expr(conn, graph, graph_id, &v.value, binding, params)?;
+                core_value_to_json(&val)
+            }
+        };
+        if !jval.is_null() {
+            map.insert(k.value.clone(), jval);
+        }
     }
     Ok(JsonValue::Object(map).to_string())
 }
@@ -775,62 +1247,103 @@ fn expr_to_json(expr: &Expression) -> Result<JsonValue> {
             Ok(JsonValue::Object(map))
         }
         other => Err(Error::not_supported(format!(
-            "dynamic property expression `{other:?}` in CREATE literal map"
+            "dynamic property expression `{other:?}`"
         ))),
+    }
+}
+
+fn eval_list_expr(
+    conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
+    graph_id: i64,
+    expr: &Expression,
+    binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
+) -> Result<Vec<Value>> {
+    let val = eval_scalar_expr(conn, graph, graph_id, expr, binding, params)?;
+    match val {
+        Value::Null => Ok(Vec::new()),
+        Value::Text(s) => match serde_json::from_str::<JsonValue>(s.as_str()) {
+            Ok(JsonValue::Array(items)) => Ok(items.iter().map(json_to_core_value).collect()),
+            _ => Ok(vec![Value::Text(s)]),
+        },
+        other => Ok(vec![other]),
     }
 }
 
 fn eval_scalar_expr(
     conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
     graph_id: i64,
     expr: &Expression,
-    binding: &HashMap<String, BoundEntity>,
+    binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
 ) -> Result<Value> {
+    if let Expression::Parameter(p) = expr {
+        return Ok(params.get(p).cloned().unwrap_or(Value::Null));
+    }
+    if let Expression::Variable(v) = expr {
+        if let Some(BoundValue::Scalar(val)) = binding.get(v) {
+            return Ok(val.clone());
+        }
+    }
     if let Ok(json) = expr_to_json(expr) {
         return Ok(json_to_core_value(&json));
     }
-    // Evaluate arbitrary expressions (e.g. `coalesce(n.hits, 0) + 1`) via VDBE!
     let nodes = owned_nodes_table(graph_id);
     let edges = owned_edges_table(graph_id);
-    let mut scope = ExprScope::new(LowerOptions {
-        use_typed_calls: false,
-    });
+    let mut scope = ExprScope::new(
+        LowerOptions {
+            use_typed_calls: false,
+        },
+        Some(graph),
+    );
     let mut base = None;
     let mut joins = Vec::new();
     let mut conds = Vec::new();
+
     for (idx, (var_name, entity)) in binding.iter().enumerate() {
         let alias = format!("_s{idx}");
-        let (tbl_name, entity_id, var_binding) = match entity {
-            BoundEntity::Node(id) => (
-                &nodes,
-                *id,
-                VarBinding::OwnedNode {
-                    alias: alias.clone(),
-                    graph_id,
-                },
-            ),
-            BoundEntity::Edge(id) => (
-                &edges,
-                *id,
-                VarBinding::OwnedEdge {
-                    alias: alias.clone(),
-                },
-            ),
-        };
-        scope.vars.insert(var_name.clone(), var_binding);
-        let tbl = table_ref(tbl_name, Some(&alias));
-        let eq = bin(
-            qual(&alias, "id"),
-            ast::Operator::Equals,
-            lit_int(entity_id),
-        );
-        if base.is_none() {
-            base = Some(tbl);
-            conds.push(eq);
-        } else {
-            joins.push(crate::lower::ast_builder::join_inner(tbl, Some(eq)));
+        match entity {
+            BoundValue::Node(nid) => {
+                scope.vars.insert(
+                    var_name.clone(),
+                    VarBinding::owned_node_table(alias.clone(), graph_id),
+                );
+                let tbl = table_ref(&nodes, Some(&alias));
+                let eq = bin(qual(&alias, "id"), ast::Operator::Equals, lit_int(*nid));
+                if base.is_none() {
+                    base = Some(tbl);
+                    conds.push(eq);
+                } else {
+                    joins.push(crate::lower::ast_builder::join_inner(tbl, Some(eq)));
+                }
+            }
+            BoundValue::Edge(eid) => {
+                scope.vars.insert(
+                    var_name.clone(),
+                    VarBinding::owned_edge_table(alias.clone()),
+                );
+                let tbl = table_ref(&edges, Some(&alias));
+                let eq = bin(qual(&alias, "id"), ast::Operator::Equals, lit_int(*eid));
+                if base.is_none() {
+                    base = Some(tbl);
+                    conds.push(eq);
+                } else {
+                    joins.push(crate::lower::ast_builder::join_inner(tbl, Some(eq)));
+                }
+            }
+            BoundValue::Scalar(val) => {
+                scope.vars.insert(
+                    var_name.clone(),
+                    VarBinding::Scalar {
+                        expr: core_value_to_ast_expr(val),
+                    },
+                );
+            }
         }
     }
+
     let lowered = lower_expr(expr, &mut scope)?;
     let from = base.map(|select| ast::FromClause { select, joins });
     let sel = select_from_one(
@@ -846,32 +1359,80 @@ fn eval_scalar_expr(
         None,
     );
     let mut stmt = conn.prepare_ast_stmt(ast::Stmt::Select(sel))?;
+    bind_query_params(&mut stmt, &scope.param_order, params)?;
     let rows = stmt.run_collect_rows()?;
     Ok(rows
-        .first()
-        .and_then(|r| r.first())
-        .cloned()
+        .into_iter()
+        .next()
+        .and_then(|mut r| r.pop())
         .unwrap_or(Value::Null))
 }
 
 fn eval_map_json(
     conn: &Arc<Connection>,
+    graph: &RegisteredGraph,
     graph_id: i64,
     expr: &Expression,
-    binding: &HashMap<String, BoundEntity>,
+    binding: &HashMap<String, BoundValue>,
+    params: &Parameters,
 ) -> Result<String> {
-    if let Ok(JsonValue::Object(map)) = expr_to_json(expr) {
-        return Ok(JsonValue::Object(map).to_string());
+    if let Expression::Map(entries) = expr {
+        return properties_to_json(conn, graph, graph_id, entries, binding, params);
     }
-    let val = eval_scalar_expr(conn, graph_id, expr, binding)?;
+    let val = eval_scalar_expr(conn, graph, graph_id, expr, binding, params)?;
     match val {
-        Value::Text(t) => Ok(t.as_str().to_owned()),
-        _ => Err(Error::catalog("SET = / += requires a map value")),
+        Value::Text(s) => Ok(s.as_str().to_owned()),
+        _ => Ok("{}".to_owned()),
     }
 }
 
-fn json_to_core_value(json: &JsonValue) -> Value {
-    match json {
+pub(crate) fn bind_query_params(
+    stmt: &mut turso_core::Statement,
+    param_order: &[String],
+    params: &Parameters,
+) -> Result<()> {
+    for (idx, name) in param_order.iter().enumerate() {
+        let value = params.get(name).cloned().unwrap_or(Value::Null);
+        let pos = NonZeroUsize::new(idx + 1).expect("1-based parameter index");
+        stmt.bind_at(pos, value)?;
+    }
+    Ok(())
+}
+
+fn core_value_to_ast_expr(val: &Value) -> Box<ast::Expr> {
+    match val {
+        Value::Null => lit_null(),
+        Value::Numeric(Numeric::Integer(i)) => lit_int(*i),
+        Value::Numeric(Numeric::Float(f)) => lit_real(f64::from(*f)),
+        Value::Text(s) => lit_text(s.as_str()),
+        Value::Blob(_) => lit_null(),
+    }
+}
+
+fn core_value_to_json(val: &Value) -> JsonValue {
+    match val {
+        Value::Null => JsonValue::Null,
+        Value::Numeric(Numeric::Integer(i)) => JsonValue::from(*i),
+        Value::Numeric(Numeric::Float(f)) => {
+            serde_json::Number::from_f64(f64::from(*f)).map_or(JsonValue::Null, JsonValue::Number)
+        }
+        Value::Text(s) => {
+            let text = s.as_str();
+            let trimmed = text.trim();
+            if (trimmed.starts_with('[') || trimmed.starts_with('{'))
+                && serde_json::from_str::<JsonValue>(trimmed).is_ok()
+            {
+                serde_json::from_str(trimmed).unwrap_or_else(|_| JsonValue::String(text.to_owned()))
+            } else {
+                JsonValue::String(text.to_owned())
+            }
+        }
+        Value::Blob(bytes) => JsonValue::Array(bytes.iter().map(|b| JsonValue::from(*b)).collect()),
+    }
+}
+
+fn json_to_core_value(val: &JsonValue) -> Value {
+    match val {
         JsonValue::Null => Value::Null,
         JsonValue::Bool(b) => Value::from_i64(i64::from(*b)),
         JsonValue::Number(n) => {
@@ -882,25 +1443,92 @@ fn json_to_core_value(json: &JsonValue) -> Value {
             }
         }
         JsonValue::String(s) => Value::build_text(s.clone()),
-        JsonValue::Array(_) | JsonValue::Object(_) => Value::build_text(json.to_string()),
+        JsonValue::Array(_) | JsonValue::Object(_) => Value::build_text(val.to_string()),
+    }
+}
+
+fn value_is_truthy(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Numeric(Numeric::Integer(i)) => *i != 0,
+        Value::Numeric(Numeric::Float(f)) => f64::from(*f) != 0.0,
+        Value::Text(s) => !s.as_str().is_empty(),
+        Value::Blob(b) => !b.is_empty(),
+    }
+}
+
+fn exprs_structurally_equal(a: &Expression, b: &Expression) -> bool {
+    match (a, b) {
+        (Expression::Literal(l1), Expression::Literal(l2)) => l1 == l2,
+        (Expression::Variable(v1), Expression::Variable(v2)) => v1 == v2,
+        (Expression::Parameter(p1), Expression::Parameter(p2)) => p1 == p2,
+        (
+            Expression::Property {
+                entity: e1,
+                name: n1,
+            },
+            Expression::Property {
+                entity: e2,
+                name: n2,
+            },
+        ) => n1.value == n2.value && exprs_structurally_equal(&e1.value, &e2.value),
+        (
+            Expression::Function {
+                name: n1,
+                arguments: a1,
+                distinct: d1,
+                star: s1,
+            },
+            Expression::Function {
+                name: n2,
+                arguments: a2,
+                distinct: d2,
+                star: s2,
+            },
+        ) => {
+            n1.value.eq_ignore_ascii_case(&n2.value)
+                && d1 == d2
+                && s1 == s2
+                && a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2.iter())
+                    .all(|(x, y)| exprs_structurally_equal(&x.value, &y.value))
+        }
+        _ => false,
     }
 }
 
 fn collect_path_vars(path: &PathPattern, out: &mut Vec<(String, bool)>) {
-    if let Some(var) = &path.start.variable {
-        if !out.iter().any(|(v, _)| v == &var.value) {
-            out.push((var.value.clone(), false));
+    if let Some(v) = &path.start.variable {
+        if !out.iter().any(|(name, _)| name == &v.value) {
+            out.push((v.value.clone(), false));
         }
     }
     for (rel, node) in &path.steps {
-        if let Some(var) = &rel.variable {
-            if !out.iter().any(|(v, _)| v == &var.value) {
-                out.push((var.value.clone(), true));
+        if let Some(rv) = &rel.variable {
+            if !out.iter().any(|(name, _)| name == &rv.value) {
+                out.push((rv.value.clone(), true));
             }
         }
-        if let Some(var) = &node.variable {
-            if !out.iter().any(|(v, _)| v == &var.value) {
-                out.push((var.value.clone(), false));
+        if let Some(nv) = &node.variable {
+            if !out.iter().any(|(name, _)| name == &nv.value) {
+                out.push((nv.value.clone(), false));
+            }
+        }
+    }
+}
+
+fn collect_role_vars(roles: &RolePattern, out: &mut Vec<(String, bool)>) {
+    if let Some(rv) = &roles.variable {
+        if !out.iter().any(|(name, _)| name == &rv.value) {
+            out.push((rv.value.clone(), true));
+        }
+    }
+    for arg in &roles.roles {
+        if let Expression::Variable(v) = &arg.player.value {
+            if !out.iter().any(|(name, _)| name == v) {
+                out.push((v.clone(), false));
             }
         }
     }

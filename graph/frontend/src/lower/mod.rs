@@ -15,10 +15,17 @@ use crate::schema_state::RegisteredGraph;
 /// Compilation options controlled by the active host mode.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LowerOptions {
-    /// When true (`DialectHost`), emits `Expr::TypedCall` for Cypher built-ins
-    /// so core skips name lookup; when false (`AttachHost`), emits standard
-    /// `Expr::FunctionCall` targeting the dynamically registered functions.
+    /// When true (`DialectHost`), Cypher built-ins run via pure-Rust
+    /// `native_ext`; when false (`AttachHost`), via dynamically registered
+    /// static extension functions.
     pub(crate) use_typed_calls: bool,
+}
+
+/// Output of compiling a read-only Cypher query into `turso_ast::Select`,
+/// including the 1-based positional order of referenced `$param` names.
+pub(crate) struct CompiledQuery {
+    pub(crate) select: ast::Select,
+    pub(crate) param_order: Vec<String>,
 }
 
 /// Returns true when any clause in `query` mutates graph state.
@@ -39,12 +46,13 @@ pub(crate) fn is_mutation_query(query: &Query) -> bool {
     branch_mutates(&query.clauses) || query.unions.iter().any(|u| branch_mutates(&u.clauses))
 }
 
-/// Compiles a read-only Cypher `Query` directly into a `turso_ast::Select`.
+/// Compiles a read-only Cypher `Query` directly into a `turso_ast::Select`
+/// together with its `$param` binding order.
 pub(crate) fn compile_read_query(
     graph: &RegisteredGraph,
     query: &Query,
     options: LowerOptions,
-) -> Result<ast::Select> {
+) -> Result<CompiledQuery> {
     read::lower_query(graph, query, options)
 }
 
@@ -55,15 +63,18 @@ pub(crate) fn compile_explain_query(
     query: &Query,
     options: LowerOptions,
     json: bool,
-) -> Result<ast::Cmd> {
-    let select = read::lower_query(graph, query, options)?;
+) -> Result<(ast::Cmd, Vec<String>)> {
+    let compiled = read::lower_query(graph, query, options)?;
     let format = if json {
         ast::EqpFormat::Json
     } else {
         ast::EqpFormat::Text
     };
-    Ok(ast::Cmd::ExplainQueryPlan {
-        stmt: ast::Stmt::Select(select),
-        format,
-    })
+    Ok((
+        ast::Cmd::ExplainQueryPlan {
+            stmt: ast::Stmt::Select(compiled.select),
+            format,
+        },
+        compiled.param_order,
+    ))
 }

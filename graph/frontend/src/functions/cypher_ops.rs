@@ -275,6 +275,100 @@ pub(super) fn split(args: &[Value]) -> Result<Value> {
     Ok(render_json(&JsonValue::Array(parts)))
 }
 
+pub(super) fn cypher_range(args: &[Value]) -> Result<Value> {
+    let (Some(start_v), Some(end_v)) = (args.first(), args.get(1)) else {
+        return Ok(Value::Null);
+    };
+    if matches!(start_v, Value::Null) || matches!(end_v, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let Value::Numeric(Numeric::Integer(start)) = start_v else {
+        return Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "range() start must be an integer",
+        ));
+    };
+    let Value::Numeric(Numeric::Integer(end)) = end_v else {
+        return Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "range() end must be an integer",
+        ));
+    };
+    let step = match args.get(2) {
+        None => 1i64,
+        Some(Value::Null) => return Ok(Value::Null),
+        Some(Value::Numeric(Numeric::Integer(s))) => *s,
+        Some(_) => {
+            return Err(cypher_limbo_error(
+                STATUS_DATA_EXCEPTION,
+                "range() step must be an integer",
+            ));
+        }
+    };
+    if step == 0 {
+        return Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "range() step must not be zero",
+        ));
+    }
+    let mut out = Vec::new();
+    let mut current = *start;
+    const MAX_RANGE_ITEMS: usize = 1_000_000;
+    while (step > 0 && current <= *end) || (step < 0 && current >= *end) {
+        if out.len() >= MAX_RANGE_ITEMS {
+            return Err(cypher_limbo_error(
+                STATUS_DATA_EXCEPTION,
+                "range() exceeded maximum list size",
+            ));
+        }
+        out.push(JsonValue::from(current));
+        match current.checked_add(step) {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    Ok(render_json(&JsonValue::Array(out)))
+}
+
+pub(super) fn cypher_reverse(args: &[Value]) -> Result<Value> {
+    let Some(val) = args.first() else {
+        return Ok(Value::Null);
+    };
+    match val {
+        Value::Null => Ok(Value::Null),
+        Value::Text(text) => {
+            if let Some(JsonValue::Array(mut items)) = parse_json_container(text.as_str()) {
+                items.reverse();
+                Ok(render_json(&JsonValue::Array(items)))
+            } else {
+                let reversed: String = text.as_str().chars().rev().collect();
+                Ok(Value::build_text(reversed))
+            }
+        }
+        _ => Err(cypher_limbo_error(
+            STATUS_DATA_EXCEPTION,
+            "reverse() requires a list or string",
+        )),
+    }
+}
+
+pub(super) fn cypher_to_boolean(args: &[Value]) -> Result<Value> {
+    let Some(val) = args.first() else {
+        return Ok(Value::Null);
+    };
+    match val {
+        Value::Null => Ok(Value::Null),
+        Value::Numeric(Numeric::Integer(0)) => Ok(Value::from_i64(0)),
+        Value::Numeric(Numeric::Integer(1)) => Ok(Value::from_i64(1)),
+        Value::Text(text) => match text.as_str().trim().to_ascii_lowercase().as_str() {
+            "true" => Ok(Value::from_i64(1)),
+            "false" => Ok(Value::from_i64(0)),
+            _ => Ok(Value::Null),
+        },
+        _ => Ok(Value::Null),
+    }
+}
+
 fn numeric_f64(value: Numeric) -> f64 {
     match value {
         Numeric::Integer(v) => v as f64,

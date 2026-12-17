@@ -49,8 +49,11 @@ pub(crate) const FUNC_CYPHER_SUB: FunctionId = FunctionId(17);
 pub(crate) const FUNC_CYPHER_CONCAT: FunctionId = FunctionId(18);
 pub(crate) const FUNC_CYPHER_DIV: FunctionId = FunctionId(19);
 pub(crate) const FUNC_SPLIT: FunctionId = FunctionId(20);
+pub(crate) const FUNC_CYPHER_RANGE: FunctionId = FunctionId(21);
+pub(crate) const FUNC_CYPHER_REVERSE: FunctionId = FunctionId(22);
+pub(crate) const FUNC_CYPHER_TO_BOOLEAN: FunctionId = FunctionId(23);
 
-pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 20] = [
+pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 23] = [
     CypherFuncSpec {
         id: FUNC_DURATION_MAKE,
         name: "duration_make",
@@ -211,6 +214,30 @@ pub(crate) const CYPHER_FUNCTIONS: [CypherFuncSpec; 20] = [
         strict: true,
         leakproof: false,
     },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_RANGE,
+        name: "cypher_range",
+        arity: FunctionArity::OneOf(&[2, 3]),
+        deterministic: true,
+        strict: false,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_REVERSE,
+        name: "cypher_reverse",
+        arity: FunctionArity::Exact(1),
+        deterministic: true,
+        strict: true,
+        leakproof: false,
+    },
+    CypherFuncSpec {
+        id: FUNC_CYPHER_TO_BOOLEAN,
+        name: "cypher_to_boolean",
+        arity: FunctionArity::Exact(1),
+        deterministic: true,
+        strict: true,
+        leakproof: true,
+    },
 ];
 
 pub(crate) fn spec_by_id(id: FunctionId) -> Option<&'static CypherFuncSpec> {
@@ -240,6 +267,9 @@ pub(crate) fn eval_function(id: FunctionId, args: &[Value]) -> Result<Value> {
         FUNC_CYPHER_CONCAT => cypher_ops::cypher_concat(args),
         FUNC_CYPHER_DIV => cypher_ops::cypher_div(args),
         FUNC_SPLIT => cypher_ops::split(args),
+        FUNC_CYPHER_RANGE => cypher_ops::cypher_range(args),
+        FUNC_CYPHER_REVERSE => cypher_ops::cypher_reverse(args),
+        FUNC_CYPHER_TO_BOOLEAN => cypher_ops::cypher_to_boolean(args),
         other => Err(crate::error::cypher_limbo_error(
             crate::error::STATUS_INTERNAL_ERROR,
             format!("unknown graph function id {}", other.0),

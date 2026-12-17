@@ -4,31 +4,47 @@ use std::collections::HashMap;
 
 use turso_ast as ast;
 use turso_graph_cypher::{
-    BinaryOperator, Expression, Literal, QuantifierKind, Spanned, UnaryOperator,
+    BinaryOperator, Expression, Literal, Pattern, PatternElement, QuantifierKind, Spanned,
+    UnaryOperator,
 };
 
 use crate::error::{Error, Result};
 use crate::functions::{
-    FUNC_CYPHER_ADD, FUNC_CYPHER_CONCAT, FUNC_CYPHER_DIV, FUNC_CYPHER_EQUALS, FUNC_CYPHER_SUB,
-    FUNC_DATETIME_ADD_DURATION, FUNC_DATETIME_SUB_DURATION, FUNC_DURATION_BETWEEN,
-    FUNC_DURATION_MAKE, FUNC_DURATION_PARSE, FUNC_SPLIT, FUNC_TEMPORAL_MAKE, FUNC_TEMPORAL_NOW,
-    FUNC_TEMPORAL_PARSE, FUNC_TEMPORAL_TRUNCATE,
+    FUNC_CYPHER_ADD, FUNC_CYPHER_CONCAT, FUNC_CYPHER_DIV, FUNC_CYPHER_EQUALS, FUNC_CYPHER_RANGE,
+    FUNC_CYPHER_REVERSE, FUNC_CYPHER_SUB, FUNC_CYPHER_TO_BOOLEAN, FUNC_DATETIME_ADD_DURATION,
+    FUNC_DATETIME_SUB_DURATION, FUNC_DURATION_BETWEEN, FUNC_DURATION_MAKE, FUNC_DURATION_PARSE,
+    FUNC_SPLIT, FUNC_TEMPORAL_MAKE, FUNC_TEMPORAL_NOW, FUNC_TEMPORAL_PARSE, FUNC_TEMPORAL_TRUNCATE,
 };
 use crate::lower::ast_builder::{
-    and_all, bin, exists, fn_call, fn_call_star, fn_call_with_distinct, id, is_not_null, is_null,
-    json_path_literal, lit_bool, lit_int, lit_null, lit_real, lit_text, one_select, or_all,
-    param_named, qual, result_col, select_from_one, subquery, table_call, table_ref, unary,
+    and_all, bin, cte, exists, fn_call, fn_call_star, fn_call_with_distinct, id, is_not_null,
+    is_null, json_path_literal, lit_bool, lit_int, lit_null, lit_real, lit_text, one_select,
+    or_all, param_named, qual, result_col, select_from_one, sorted_col, subquery, table_call,
+    table_ref, unary,
 };
 use crate::lower::LowerOptions;
 use crate::schema_init::owned_labels_table;
+use crate::schema_state::RegisteredGraph;
 
 /// How a bound Cypher variable is represented in the active SQL `FROM` scope.
 #[derive(Debug, Clone)]
 pub(crate) enum VarBinding {
-    /// Owned node row in `__turso_internal_g_n{id}` aliased as `alias`.
-    OwnedNode { alias: String, graph_id: i64 },
-    /// Owned edge row in `__turso_internal_g_e{id}` aliased as `alias`.
-    OwnedEdge { alias: String },
+    /// Owned node row in `__turso_internal_g_n{id}` (or carried through a `WITH` CTE).
+    OwnedNode {
+        alias: String,
+        id_col: String,
+        labels_col: String,
+        props_col: String,
+        graph_id: i64,
+    },
+    /// Owned edge row in `__turso_internal_g_e{id}` (or carried through a `WITH` CTE).
+    OwnedEdge {
+        alias: String,
+        id_col: String,
+        type_col: String,
+        src_col: String,
+        dst_col: String,
+        props_col: String,
+    },
     /// Adopted SQLite node table row aliased as `alias`.
     AdoptedNode {
         alias: String,
@@ -39,31 +55,75 @@ pub(crate) enum VarBinding {
     AdoptedEdge {
         alias: String,
         id_col: String,
+        start_col: String,
+        end_col: String,
         source_name: String,
     },
-    /// Scalar / projected column (from `WITH`, `UNWIND`, or `CALL`).
+    /// Scalar / projected column (from `WITH`, `UNWIND`, `CALL`, or quantifier).
     Scalar { expr: Box<ast::Expr> },
 }
 
-/// Active variable bindings and parameter numbering during lowering.
-pub(crate) struct ExprScope {
-    pub(crate) options: LowerOptions,
-    pub(crate) vars: HashMap<String, VarBinding>,
-    pub(crate) params: HashMap<String, u32>,
-}
-
-impl ExprScope {
-    pub(crate) fn new(options: LowerOptions) -> Self {
-        Self {
-            options,
-            vars: HashMap::new(),
-            params: HashMap::new(),
+impl VarBinding {
+    pub(crate) fn owned_node_table(alias: String, graph_id: i64) -> Self {
+        Self::OwnedNode {
+            alias,
+            id_col: "id".to_owned(),
+            labels_col: "labels".to_owned(),
+            props_col: "props".to_owned(),
+            graph_id,
         }
     }
 
-    pub(crate) fn param_index(&mut self, name: &str) -> u32 {
-        let next = self.params.len() as u32 + 1;
-        *self.params.entry(name.to_owned()).or_insert(next)
+    pub(crate) fn owned_edge_table(alias: String) -> Self {
+        Self::OwnedEdge {
+            alias,
+            id_col: "id".to_owned(),
+            type_col: "type".to_owned(),
+            src_col: "src".to_owned(),
+            dst_col: "dst".to_owned(),
+            props_col: "props".to_owned(),
+        }
+    }
+}
+
+/// Active variable bindings, alias generator, and parameter numbering during
+/// expression lowering.
+pub(crate) struct ExprScope<'a> {
+    pub(crate) options: LowerOptions,
+    pub(crate) graph: Option<&'a RegisteredGraph>,
+    pub(crate) vars: HashMap<String, VarBinding>,
+    pub(crate) params: HashMap<String, u32>,
+    pub(crate) param_order: Vec<String>,
+    pub(crate) alias_seq: usize,
+}
+
+impl<'a> ExprScope<'a> {
+    pub(crate) fn new(options: LowerOptions, graph: Option<&'a RegisteredGraph>) -> Self {
+        Self {
+            options,
+            graph,
+            vars: HashMap::new(),
+            params: HashMap::new(),
+            param_order: Vec::new(),
+            alias_seq: 0,
+        }
+    }
+
+    pub(crate) fn fresh_alias(&mut self, prefix: &str) -> String {
+        let id = self.alias_seq;
+        self.alias_seq += 1;
+        format!("_{prefix}{id}")
+    }
+
+    pub(crate) fn param_index(&mut self, raw_name: &str) -> u32 {
+        let key = raw_name.strip_prefix('$').unwrap_or(raw_name);
+        if let Some(&idx) = self.params.get(key) {
+            return idx;
+        }
+        let next = self.param_order.len() as u32 + 1;
+        self.params.insert(key.to_owned(), next);
+        self.param_order.push(key.to_owned());
+        next
     }
 
     #[expect(
@@ -82,7 +142,7 @@ impl ExprScope {
 }
 
 /// Lowers one Cypher expression into `turso_ast::Expr`.
-pub(crate) fn lower_expr(expr: &Expression, scope: &mut ExprScope) -> Result<Box<ast::Expr>> {
+pub(crate) fn lower_expr(expr: &Expression, scope: &mut ExprScope<'_>) -> Result<Box<ast::Expr>> {
     match expr {
         Expression::Literal(lit) => Ok(lower_literal(lit)),
         Expression::Variable(var) => lower_variable(var, scope),
@@ -150,15 +210,61 @@ pub(crate) fn lower_expr(expr: &Expression, scope: &mut ExprScope) -> Result<Box
         Expression::HasLabels { operand, labels } => {
             lower_has_labels(&operand.value, labels, scope)
         }
-        Expression::Index { base, index } => {
-            let base_expr = lower_expr(&base.value, scope)?;
-            let idx_expr = lower_expr(&index.value, scope)?;
-            let path = bin(
-                bin(lit_text("$["), ast::Operator::Concat, idx_expr),
-                ast::Operator::Concat,
-                lit_text("]"),
-            );
-            Ok(fn_call("json_extract", vec![base_expr, path]))
+        Expression::Index { base, index } => lower_index(&base.value, &index.value, scope),
+        Expression::Slice { base, from, to } => {
+            lower_slice(&base.value, from.as_deref(), to.as_deref(), scope)
+        }
+        Expression::ListComprehension {
+            variable,
+            list,
+            predicate,
+            map,
+        } => lower_list_comprehension(
+            &variable.value,
+            &list.value,
+            predicate.as_deref(),
+            map.as_deref(),
+            scope,
+        ),
+        Expression::Reduce {
+            accumulator,
+            initial,
+            variable,
+            list,
+            expression,
+        } => lower_reduce(
+            &accumulator.value,
+            &initial.value,
+            &variable.value,
+            &list.value,
+            &expression.value,
+            scope,
+        ),
+        Expression::PatternSubquery {
+            count,
+            paths,
+            predicate,
+        } => {
+            let graph = scope.graph.ok_or_else(|| {
+                Error::not_supported("pattern subquery requires an active graph context")
+            })?;
+            crate::lower::read::lower_pattern_subquery(
+                graph,
+                scope,
+                paths,
+                predicate.as_deref(),
+                *count,
+            )
+        }
+        Expression::PatternPredicate { path } => {
+            let graph = scope.graph.ok_or_else(|| {
+                Error::not_supported("pattern predicate requires an active graph context")
+            })?;
+            let pattern = Pattern {
+                elements: vec![PatternElement::Path((**path).clone())],
+                span: path.span,
+            };
+            crate::lower::read::lower_pattern_subquery(graph, scope, &pattern, None, false)
         }
         Expression::Function {
             name: fn_name,
@@ -183,9 +289,6 @@ pub(crate) fn lower_expr(expr: &Expression, scope: &mut ExprScope) -> Result<Box
                 }),
             }))
         }
-        other => Err(Error::not_supported(format!(
-            "expression form not yet lowered in turso_ast compiler: {other:?}"
-        ))),
     }
 }
 
@@ -210,6 +313,35 @@ pub(crate) fn contains_aggregate(expr: &Expression) -> bool {
         Expression::Property { entity, .. } => contains_aggregate(&entity.value),
         Expression::Index { base, index } => {
             contains_aggregate(&base.value) || contains_aggregate(&index.value)
+        }
+        Expression::Slice { base, from, to } => {
+            contains_aggregate(&base.value)
+                || from
+                    .as_deref()
+                    .is_some_and(|e| contains_aggregate(&e.value))
+                || to.as_deref().is_some_and(|e| contains_aggregate(&e.value))
+        }
+        Expression::ListComprehension {
+            list,
+            predicate,
+            map,
+            ..
+        } => {
+            contains_aggregate(&list.value)
+                || predicate
+                    .as_deref()
+                    .is_some_and(|e| contains_aggregate(&e.value))
+                || map.as_deref().is_some_and(|e| contains_aggregate(&e.value))
+        }
+        Expression::Reduce {
+            initial,
+            list,
+            expression,
+            ..
+        } => {
+            contains_aggregate(&initial.value)
+                || contains_aggregate(&list.value)
+                || contains_aggregate(&expression.value)
         }
         Expression::Case {
             subject,
@@ -242,11 +374,11 @@ fn lower_literal(lit: &Literal) -> Box<ast::Expr> {
     }
 }
 
-fn lower_variable(var: &str, scope: &ExprScope) -> Result<Box<ast::Expr>> {
+fn lower_variable(var: &str, scope: &ExprScope<'_>) -> Result<Box<ast::Expr>> {
     match scope.vars.get(var) {
-        Some(VarBinding::OwnedNode { alias, .. }) => Ok(qual(alias, "id")),
-        Some(VarBinding::OwnedEdge { alias }) => Ok(qual(alias, "id")),
-        Some(VarBinding::AdoptedNode { alias, id_col, .. })
+        Some(VarBinding::OwnedNode { alias, id_col, .. })
+        | Some(VarBinding::OwnedEdge { alias, id_col, .. })
+        | Some(VarBinding::AdoptedNode { alias, id_col, .. })
         | Some(VarBinding::AdoptedEdge { alias, id_col, .. }) => Ok(qual(alias, id_col)),
         Some(VarBinding::Scalar { expr }) => Ok(expr.clone()),
         None => Ok(id(var)),
@@ -256,15 +388,20 @@ fn lower_variable(var: &str, scope: &ExprScope) -> Result<Box<ast::Expr>> {
 fn lower_property(
     entity: &Expression,
     prop: &str,
-    scope: &mut ExprScope,
+    scope: &mut ExprScope<'_>,
 ) -> Result<Box<ast::Expr>> {
     if let Expression::Variable(var) = entity {
         match scope.vars.get(var) {
-            Some(VarBinding::OwnedNode { alias, .. }) | Some(VarBinding::OwnedEdge { alias }) => {
+            Some(VarBinding::OwnedNode {
+                alias, props_col, ..
+            })
+            | Some(VarBinding::OwnedEdge {
+                alias, props_col, ..
+            }) => {
                 // Uses core/json in-place SIMD JSONB path lookup directly.
                 return Ok(fn_call(
                     "jsonb_extract",
-                    vec![qual(alias, "props"), json_path_literal(prop)],
+                    vec![qual(alias, props_col), json_path_literal(prop)],
                 ));
             }
             Some(VarBinding::AdoptedNode { alias, .. })
@@ -279,11 +416,297 @@ fn lower_property(
     Ok(fn_call("json_extract", vec![base, json_path_literal(prop)]))
 }
 
+fn lower_index(
+    base: &Expression,
+    index: &Expression,
+    scope: &mut ExprScope<'_>,
+) -> Result<Box<ast::Expr>> {
+    let base_expr = lower_expr(base, scope)?;
+    let idx_expr = lower_expr(index, scope)?;
+
+    // Dynamic map key vs list index (including negative list indices).
+    let neg_pos = bin(
+        fn_call("json_array_length", vec![base_expr.clone()]),
+        ast::Operator::Add,
+        idx_expr.clone(),
+    );
+    let pos_path = bin(
+        bin(lit_text("$["), ast::Operator::Concat, idx_expr.clone()),
+        ast::Operator::Concat,
+        lit_text("]"),
+    );
+    let neg_path = bin(
+        bin(lit_text("$["), ast::Operator::Concat, neg_pos.clone()),
+        ast::Operator::Concat,
+        lit_text("]"),
+    );
+    let key_path = bin(
+        bin(lit_text("$.\""), ast::Operator::Concat, idx_expr.clone()),
+        ast::Operator::Concat,
+        lit_text("\""),
+    );
+    Ok(Box::new(ast::Expr::Case {
+        base: None,
+        when_then_pairs: vec![
+            (
+                bin(
+                    fn_call("typeof", vec![idx_expr.clone()]),
+                    ast::Operator::Equals,
+                    lit_text("text"),
+                ),
+                fn_call("json_extract", vec![base_expr.clone(), key_path]),
+            ),
+            (
+                bin(idx_expr, ast::Operator::Less, lit_int(0)),
+                Box::new(ast::Expr::Case {
+                    base: None,
+                    when_then_pairs: vec![(
+                        bin(neg_pos, ast::Operator::Less, lit_int(0)),
+                        lit_null(),
+                    )],
+                    else_expr: Some(fn_call("json_extract", vec![base_expr.clone(), neg_path])),
+                }),
+            ),
+        ],
+        else_expr: Some(fn_call("json_extract", vec![base_expr, pos_path])),
+    }))
+}
+
+fn lower_slice(
+    base: &Expression,
+    from: Option<&Spanned<Expression>>,
+    to: Option<&Spanned<Expression>>,
+    scope: &mut ExprScope<'_>,
+) -> Result<Box<ast::Expr>> {
+    let base_expr = lower_expr(base, scope)?;
+    let alias = scope.fresh_alias("sl");
+    let len_expr = fn_call("json_array_length", vec![base_expr.clone()]);
+
+    let mut preds = Vec::new();
+    if let Some(f) = from {
+        let f_expr = lower_expr(&f.value, scope)?;
+        let norm_from = Box::new(ast::Expr::Case {
+            base: None,
+            when_then_pairs: vec![(
+                bin(f_expr.clone(), ast::Operator::Less, lit_int(0)),
+                bin(len_expr.clone(), ast::Operator::Add, f_expr.clone()),
+            )],
+            else_expr: Some(f_expr),
+        });
+        preds.push(bin(
+            qual(&alias, "key"),
+            ast::Operator::GreaterEquals,
+            norm_from,
+        ));
+    }
+    if let Some(t) = to {
+        let t_expr = lower_expr(&t.value, scope)?;
+        let norm_to = Box::new(ast::Expr::Case {
+            base: None,
+            when_then_pairs: vec![(
+                bin(t_expr.clone(), ast::Operator::Less, lit_int(0)),
+                bin(len_expr, ast::Operator::Add, t_expr.clone()),
+            )],
+            else_expr: Some(t_expr),
+        });
+        preds.push(bin(qual(&alias, "key"), ast::Operator::Less, norm_to));
+    }
+
+    let sel = select_from_one(
+        None,
+        one_select(
+            false,
+            vec![result_col(
+                fn_call(
+                    "coalesce",
+                    vec![
+                        fn_call("json_group_array", vec![qual(&alias, "value")]),
+                        lit_text("[]"),
+                    ],
+                ),
+                None,
+            )],
+            Some(ast::FromClause {
+                select: table_call("json_each", vec![base_expr.clone()], Some(&alias)),
+                joins: Vec::new(),
+            }),
+            and_all(preds),
+            None,
+        ),
+        Vec::new(),
+        None,
+    );
+    Ok(Box::new(ast::Expr::Case {
+        base: None,
+        when_then_pairs: vec![(is_null(base_expr), lit_null())],
+        else_expr: Some(subquery(sel)),
+    }))
+}
+
+fn lower_list_comprehension(
+    var: &str,
+    list: &Expression,
+    predicate: Option<&Spanned<Expression>>,
+    map: Option<&Spanned<Expression>>,
+    scope: &mut ExprScope<'_>,
+) -> Result<Box<ast::Expr>> {
+    let list_expr = lower_expr(list, scope)?;
+    let alias = scope.fresh_alias("lc");
+    let prev = scope.vars.insert(
+        var.to_owned(),
+        VarBinding::Scalar {
+            expr: qual(&alias, "value"),
+        },
+    );
+    let pred_expr = predicate.map(|p| lower_expr(&p.value, scope)).transpose()?;
+    let map_expr = match map {
+        Some(m) => lower_expr(&m.value, scope)?,
+        None => qual(&alias, "value"),
+    };
+    restore_var(scope, var, prev);
+
+    let sel = select_from_one(
+        None,
+        one_select(
+            false,
+            vec![result_col(
+                fn_call(
+                    "coalesce",
+                    vec![fn_call("json_group_array", vec![map_expr]), lit_text("[]")],
+                ),
+                None,
+            )],
+            Some(ast::FromClause {
+                select: table_call("json_each", vec![list_expr.clone()], Some(&alias)),
+                joins: Vec::new(),
+            }),
+            pred_expr,
+            None,
+        ),
+        Vec::new(),
+        None,
+    );
+    Ok(Box::new(ast::Expr::Case {
+        base: None,
+        when_then_pairs: vec![(is_null(list_expr), lit_null())],
+        else_expr: Some(subquery(sel)),
+    }))
+}
+
+fn lower_reduce(
+    acc_var: &str,
+    initial: &Expression,
+    item_var: &str,
+    list: &Expression,
+    step: &Expression,
+    scope: &mut ExprScope<'_>,
+) -> Result<Box<ast::Expr>> {
+    let init_expr = lower_expr(initial, scope)?;
+    let list_expr = lower_expr(list, scope)?;
+    let cte_name = scope.fresh_alias("red");
+    let rec_alias = scope.fresh_alias("rr");
+
+    let item_path = bin(
+        bin(
+            lit_text("$["),
+            ast::Operator::Concat,
+            qual(&rec_alias, "idx"),
+        ),
+        ast::Operator::Concat,
+        lit_text("]"),
+    );
+    let item_expr = fn_call("json_extract", vec![list_expr.clone(), item_path]);
+
+    let prev_acc = scope.vars.insert(
+        acc_var.to_owned(),
+        VarBinding::Scalar {
+            expr: qual(&rec_alias, "acc"),
+        },
+    );
+    let prev_item = scope
+        .vars
+        .insert(item_var.to_owned(), VarBinding::Scalar { expr: item_expr });
+    let step_expr = lower_expr(step, scope)?;
+    restore_var(scope, item_var, prev_item);
+    restore_var(scope, acc_var, prev_acc);
+
+    let base_sel = one_select(
+        false,
+        vec![
+            result_col(lit_int(0), Some("idx")),
+            result_col(init_expr, Some("acc")),
+        ],
+        None,
+        None,
+        None,
+    );
+    let step_sel = one_select(
+        false,
+        vec![
+            result_col(
+                bin(qual(&rec_alias, "idx"), ast::Operator::Add, lit_int(1)),
+                None,
+            ),
+            result_col(step_expr, None),
+        ],
+        Some(ast::FromClause {
+            select: table_ref(&cte_name, Some(&rec_alias)),
+            joins: Vec::new(),
+        }),
+        Some(bin(
+            qual(&rec_alias, "idx"),
+            ast::Operator::Less,
+            fn_call("json_array_length", vec![list_expr.clone()]),
+        )),
+        None,
+    );
+    let cte_sel = ast::Select {
+        with: None,
+        body: ast::SelectBody {
+            select: base_sel,
+            compounds: vec![ast::CompoundSelect {
+                operator: ast::CompoundOperator::UnionAll,
+                select: step_sel,
+            }],
+        },
+        order_by: Vec::new(),
+        limit: None,
+    };
+
+    let outer = select_from_one(
+        Some(ast::With {
+            recursive: true,
+            ctes: vec![cte(&cte_name, &["idx", "acc"], cte_sel)],
+        }),
+        one_select(
+            false,
+            vec![result_col(id("acc"), None)],
+            Some(ast::FromClause {
+                select: table_ref(&cte_name, None),
+                joins: Vec::new(),
+            }),
+            None,
+            None,
+        ),
+        vec![sorted_col(id("idx"), true)],
+        Some(ast::Limit {
+            expr: lit_int(1),
+            offset: None,
+        }),
+    );
+
+    Ok(Box::new(ast::Expr::Case {
+        base: None,
+        when_then_pairs: vec![(is_null(list_expr), lit_null())],
+        else_expr: Some(subquery(outer)),
+    }))
+}
+
 fn lower_binary(
     left: &Expression,
     op: BinaryOperator,
     right: &Expression,
-    scope: &mut ExprScope,
+    scope: &mut ExprScope<'_>,
 ) -> Result<Box<ast::Expr>> {
     match op {
         BinaryOperator::Or => Ok(bin(
@@ -308,9 +731,7 @@ fn lower_binary(
         BinaryOperator::Equal => {
             let l = lower_expr(left, scope)?;
             let r = lower_expr(right, scope)?;
-            if matches!(left, Expression::List(_) | Expression::Map(_))
-                || matches!(right, Expression::List(_) | Expression::Map(_))
-            {
+            if is_container_expr(left) || is_container_expr(right) {
                 Ok(scope.cypher_call(FUNC_CYPHER_EQUALS, "cypher_equals", vec![l, r]))
             } else {
                 Ok(bin(l, ast::Operator::Equals, r))
@@ -319,7 +740,14 @@ fn lower_binary(
         BinaryOperator::NotEqual => {
             let l = lower_expr(left, scope)?;
             let r = lower_expr(right, scope)?;
-            Ok(bin(l, ast::Operator::NotEquals, r))
+            if is_container_expr(left) || is_container_expr(right) {
+                Ok(unary(
+                    ast::UnaryOperator::Not,
+                    scope.cypher_call(FUNC_CYPHER_EQUALS, "cypher_equals", vec![l, r]),
+                ))
+            } else {
+                Ok(bin(l, ast::Operator::NotEquals, r))
+            }
         }
         BinaryOperator::Less => Ok(bin(
             lower_expr(left, scope)?,
@@ -434,22 +862,27 @@ fn lower_binary(
                 }));
             }
             let r = lower_expr(right, scope)?;
+            let in_alias = scope.fresh_alias("in");
             let sub = select_from_one(
                 None,
                 one_select(
                     false,
                     vec![result_col(lit_int(1), None)],
                     Some(ast::FromClause {
-                        select: table_call("json_each", vec![r], Some("_in")),
+                        select: table_call("json_each", vec![r.clone()], Some(&in_alias)),
                         joins: Vec::new(),
                     }),
-                    Some(bin(qual("_in", "value"), ast::Operator::Equals, l)),
+                    Some(bin(qual(&in_alias, "value"), ast::Operator::Equals, l)),
                     None,
                 ),
                 Vec::new(),
                 None,
             );
-            Ok(exists(sub))
+            Ok(Box::new(ast::Expr::Case {
+                base: None,
+                when_then_pairs: vec![(is_null(r), lit_null())],
+                else_expr: Some(exists(sub)),
+            }))
         }
         BinaryOperator::JsonGet => Ok(bin(
             lower_expr(left, scope)?,
@@ -470,34 +903,44 @@ fn lower_binary(
 fn lower_has_labels(
     operand: &Expression,
     labels: &[Spanned<String>],
-    scope: &mut ExprScope,
+    scope: &mut ExprScope<'_>,
 ) -> Result<Box<ast::Expr>> {
     if labels.is_empty() {
         return Ok(lit_bool(true));
     }
     if let Expression::Variable(var) = operand {
-        match scope.vars.get(var) {
-            Some(VarBinding::OwnedNode { alias, graph_id }) => {
-                let lbl_table = owned_labels_table(*graph_id);
+        match scope.vars.get(var).cloned() {
+            Some(VarBinding::OwnedNode {
+                alias,
+                id_col,
+                graph_id,
+                ..
+            }) => {
+                let lbl_table = owned_labels_table(graph_id);
                 let mut checks = Vec::with_capacity(labels.len());
                 for lbl in labels {
+                    let hl_alias = scope.fresh_alias("hl");
                     let sub = select_from_one(
                         None,
                         one_select(
                             false,
                             vec![result_col(lit_int(1), None)],
                             Some(ast::FromClause {
-                                select: table_ref(&lbl_table, Some("_hl")),
+                                select: table_ref(&lbl_table, Some(&hl_alias)),
                                 joins: Vec::new(),
                             }),
                             Some(bin(
                                 bin(
-                                    qual("_hl", "label"),
+                                    qual(&hl_alias, "label"),
                                     ast::Operator::Equals,
                                     lit_text(&lbl.value),
                                 ),
                                 ast::Operator::And,
-                                bin(qual("_hl", "nid"), ast::Operator::Equals, qual(alias, "id")),
+                                bin(
+                                    qual(&hl_alias, "nid"),
+                                    ast::Operator::Equals,
+                                    qual(&alias, &id_col),
+                                ),
                             )),
                             None,
                         ),
@@ -511,7 +954,7 @@ fn lower_has_labels(
             Some(VarBinding::AdoptedNode { source_name, .. }) => {
                 let matches_all = labels
                     .iter()
-                    .all(|l| l.value.eq_ignore_ascii_case(source_name));
+                    .all(|l| l.value.eq_ignore_ascii_case(&source_name));
                 return Ok(lit_bool(matches_all));
             }
             _ => {}
@@ -527,7 +970,7 @@ fn lower_function(
     arguments: &[Spanned<Expression>],
     distinct: bool,
     star: bool,
-    scope: &mut ExprScope,
+    scope: &mut ExprScope<'_>,
 ) -> Result<Box<ast::Expr>> {
     let lc = fn_name.to_ascii_lowercase();
     if star && lc == "count" {
@@ -546,8 +989,10 @@ fn lower_function(
                 .ok_or_else(|| Error::catalog("labels() requires 1 argument"))?;
             if let Expression::Variable(var) = &arg.value {
                 match scope.vars.get(var) {
-                    Some(VarBinding::OwnedNode { alias, .. }) => {
-                        return Ok(fn_call("json", vec![qual(alias, "labels")]));
+                    Some(VarBinding::OwnedNode {
+                        alias, labels_col, ..
+                    }) => {
+                        return Ok(fn_call("json", vec![qual(alias, labels_col)]));
                     }
                     Some(VarBinding::AdoptedNode { source_name, .. }) => {
                         return Ok(fn_call("json_array", vec![lit_text(source_name)]));
@@ -565,8 +1010,10 @@ fn lower_function(
                 .ok_or_else(|| Error::catalog("type() requires 1 argument"))?;
             if let Expression::Variable(var) = &arg.value {
                 match scope.vars.get(var) {
-                    Some(VarBinding::OwnedEdge { alias }) => {
-                        return Ok(qual(alias, "type"));
+                    Some(VarBinding::OwnedEdge {
+                        alias, type_col, ..
+                    }) => {
+                        return Ok(qual(alias, type_col));
                     }
                     Some(VarBinding::AdoptedEdge { source_name, .. }) => {
                         return Ok(lit_text(source_name));
@@ -578,30 +1025,210 @@ fn lower_function(
                 "type() requires a bound relationship variable",
             ))
         }
+        "startnode" => {
+            let arg = arguments
+                .first()
+                .ok_or_else(|| Error::catalog("startNode() requires 1 argument"))?;
+            if let Expression::Variable(var) = &arg.value {
+                match scope.vars.get(var) {
+                    Some(VarBinding::OwnedEdge { alias, src_col, .. }) => {
+                        return Ok(qual(alias, src_col));
+                    }
+                    Some(VarBinding::AdoptedEdge {
+                        alias, start_col, ..
+                    }) => {
+                        return Ok(qual(alias, start_col));
+                    }
+                    _ => {}
+                }
+            }
+            Err(Error::not_supported(
+                "startNode() requires a bound relationship variable",
+            ))
+        }
+        "endnode" => {
+            let arg = arguments
+                .first()
+                .ok_or_else(|| Error::catalog("endNode() requires 1 argument"))?;
+            if let Expression::Variable(var) = &arg.value {
+                match scope.vars.get(var) {
+                    Some(VarBinding::OwnedEdge { alias, dst_col, .. }) => {
+                        return Ok(qual(alias, dst_col));
+                    }
+                    Some(VarBinding::AdoptedEdge { alias, end_col, .. }) => {
+                        return Ok(qual(alias, end_col));
+                    }
+                    _ => {}
+                }
+            }
+            Err(Error::not_supported(
+                "endNode() requires a bound relationship variable",
+            ))
+        }
         "properties" => {
             let arg = arguments
                 .first()
                 .ok_or_else(|| Error::catalog("properties() requires 1 argument"))?;
             if let Expression::Variable(var) = &arg.value {
                 match scope.vars.get(var) {
-                    Some(VarBinding::OwnedNode { alias, .. })
-                    | Some(VarBinding::OwnedEdge { alias }) => {
-                        return Ok(fn_call("json", vec![qual(alias, "props")]));
+                    Some(VarBinding::OwnedNode {
+                        alias, props_col, ..
+                    })
+                    | Some(VarBinding::OwnedEdge {
+                        alias, props_col, ..
+                    }) => {
+                        return Ok(fn_call("json", vec![qual(alias, props_col)]));
                     }
                     _ => {}
                 }
             }
             lower_expr(&arg.value, scope)
         }
+        "keys" => {
+            let arg = arguments
+                .first()
+                .ok_or_else(|| Error::catalog("keys() requires 1 argument"))?;
+            let json_expr = if let Expression::Variable(var) = &arg.value {
+                match scope.vars.get(var) {
+                    Some(VarBinding::OwnedNode {
+                        alias, props_col, ..
+                    })
+                    | Some(VarBinding::OwnedEdge {
+                        alias, props_col, ..
+                    }) => fn_call("json", vec![qual(alias, props_col)]),
+                    _ => lower_expr(&arg.value, scope)?,
+                }
+            } else {
+                lower_expr(&arg.value, scope)?
+            };
+            let alias = scope.fresh_alias("k");
+            let sel = select_from_one(
+                None,
+                one_select(
+                    false,
+                    vec![result_col(
+                        fn_call(
+                            "coalesce",
+                            vec![
+                                fn_call("json_group_array", vec![qual(&alias, "key")]),
+                                lit_text("[]"),
+                            ],
+                        ),
+                        None,
+                    )],
+                    Some(ast::FromClause {
+                        select: table_call("json_each", vec![json_expr.clone()], Some(&alias)),
+                        joins: Vec::new(),
+                    }),
+                    None,
+                    None,
+                ),
+                Vec::new(),
+                None,
+            );
+            Ok(Box::new(ast::Expr::Case {
+                base: None,
+                when_then_pairs: vec![(is_null(json_expr), lit_null())],
+                else_expr: Some(subquery(sel)),
+            }))
+        }
         "collect" => {
             let lowered = lower_args(arguments, scope)?;
-            Ok(fn_call_with_distinct("json_group_array", lowered, distinct))
+            Ok(fn_call(
+                "coalesce",
+                vec![
+                    fn_call_with_distinct("json_group_array", lowered, distinct),
+                    lit_text("[]"),
+                ],
+            ))
+        }
+        "range" => {
+            let args = lower_args(arguments, scope)?;
+            Ok(scope.cypher_call(FUNC_CYPHER_RANGE, "cypher_range", args))
+        }
+        "reverse" => {
+            let args = lower_args(arguments, scope)?;
+            Ok(scope.cypher_call(FUNC_CYPHER_REVERSE, "cypher_reverse", args))
+        }
+        "tail" => {
+            let mut args = lower_args(arguments, scope)?;
+            let list = args
+                .pop()
+                .ok_or_else(|| Error::catalog("tail() requires 1 argument"))?;
+            let alias = scope.fresh_alias("tl");
+            let sel = select_from_one(
+                None,
+                one_select(
+                    false,
+                    vec![result_col(
+                        fn_call(
+                            "coalesce",
+                            vec![
+                                fn_call("json_group_array", vec![qual(&alias, "value")]),
+                                lit_text("[]"),
+                            ],
+                        ),
+                        None,
+                    )],
+                    Some(ast::FromClause {
+                        select: table_call("json_each", vec![list.clone()], Some(&alias)),
+                        joins: Vec::new(),
+                    }),
+                    Some(bin(
+                        qual(&alias, "key"),
+                        ast::Operator::GreaterEquals,
+                        lit_int(1),
+                    )),
+                    None,
+                ),
+                Vec::new(),
+                None,
+            );
+            Ok(Box::new(ast::Expr::Case {
+                base: None,
+                when_then_pairs: vec![(is_null(list), lit_null())],
+                else_expr: Some(subquery(sel)),
+            }))
         }
         "tolower" | "lower" => Ok(fn_call("lower", lower_args(arguments, scope)?)),
         "toupper" | "upper" => Ok(fn_call("upper", lower_args(arguments, scope)?)),
         "ltrim" => Ok(fn_call("ltrim", lower_args(arguments, scope)?)),
         "rtrim" => Ok(fn_call("rtrim", lower_args(arguments, scope)?)),
         "trim" => Ok(fn_call("trim", lower_args(arguments, scope)?)),
+        "replace" => Ok(fn_call("replace", lower_args(arguments, scope)?)),
+        "coalesce" => Ok(fn_call("coalesce", lower_args(arguments, scope)?)),
+        "left" => {
+            let args = lower_args(arguments, scope)?;
+            if args.len() != 2 {
+                return Err(Error::catalog("left() requires 2 arguments"));
+            }
+            Ok(fn_call(
+                "substr",
+                vec![args[0].clone(), lit_int(1), args[1].clone()],
+            ))
+        }
+        "right" => {
+            let args = lower_args(arguments, scope)?;
+            if args.len() != 2 {
+                return Err(Error::catalog("right() requires 2 arguments"));
+            }
+            let start = fn_call(
+                "max",
+                vec![
+                    lit_int(1),
+                    bin(
+                        bin(
+                            fn_call("length", vec![args[0].clone()]),
+                            ast::Operator::Subtract,
+                            args[1].clone(),
+                        ),
+                        ast::Operator::Add,
+                        lit_int(1),
+                    ),
+                ],
+            );
+            Ok(fn_call("substr", vec![args[0].clone(), start]))
+        }
         "substring" => {
             let mut args = lower_args(arguments, scope)?;
             if args.len() >= 2 {
@@ -651,6 +1278,16 @@ fn lower_function(
             let args = lower_args(arguments, scope)?;
             Ok(scope.cypher_call(FUNC_SPLIT, "split", args))
         }
+        "toboolean" | "tobooleanornull" => {
+            let args = lower_args(arguments, scope)?;
+            Ok(scope.cypher_call(FUNC_CYPHER_TO_BOOLEAN, "cypher_to_boolean", args))
+        }
+        "e" => Ok(fn_call("exp", vec![lit_real(1.0)])),
+        "rand" => Ok(bin(
+            fn_call("abs", vec![fn_call("random", Vec::new())]),
+            ast::Operator::Divide,
+            lit_real(9_223_372_036_854_775_808.0),
+        )),
         "date" | "time" | "localtime" | "datetime" | "localdatetime" => {
             let args = lower_args(arguments, scope)?;
             if args.is_empty() {
@@ -700,7 +1337,7 @@ fn lower_function(
             let args = lower_args(arguments, scope)?;
             Ok(scope.cypher_call(FUNC_DATETIME_SUB_DURATION, "datetime_sub_duration", args))
         }
-        "tointeger" => Ok(Box::new(ast::Expr::Cast {
+        "tointeger" | "tointegerornull" => Ok(Box::new(ast::Expr::Cast {
             expr: lower_args(arguments, scope)?
                 .into_iter()
                 .next()
@@ -711,7 +1348,7 @@ fn lower_function(
                 array_dimensions: 0,
             }),
         })),
-        "tofloat" => Ok(Box::new(ast::Expr::Cast {
+        "tofloat" | "tofloatornull" => Ok(Box::new(ast::Expr::Cast {
             expr: lower_args(arguments, scope)?
                 .into_iter()
                 .next()
@@ -722,7 +1359,7 @@ fn lower_function(
                 array_dimensions: 0,
             }),
         })),
-        "tostring" => Ok(Box::new(ast::Expr::Cast {
+        "tostring" | "tostringornull" => Ok(Box::new(ast::Expr::Cast {
             expr: lower_args(arguments, scope)?
                 .into_iter()
                 .next()
@@ -745,29 +1382,24 @@ fn lower_quantifier(
     var: &str,
     list: &Expression,
     predicate: &Expression,
-    scope: &mut ExprScope,
+    scope: &mut ExprScope<'_>,
 ) -> Result<Box<ast::Expr>> {
     let list_expr = lower_expr(list, scope)?;
+    let q_alias = scope.fresh_alias("q");
     let prev = scope.vars.insert(
         var.to_owned(),
         VarBinding::Scalar {
-            expr: qual("_q", "value"),
+            expr: qual(&q_alias, "value"),
         },
     );
     let pred_expr = lower_expr(predicate, scope)?;
-    match prev {
-        Some(old) => {
-            scope.vars.insert(var.to_owned(), old);
-        }
-        None => {
-            scope.vars.remove(var);
-        }
-    }
+    restore_var(scope, var, prev);
+
     let from = Some(ast::FromClause {
-        select: table_call("json_each", vec![list_expr], Some("_q")),
+        select: table_call("json_each", vec![list_expr.clone()], Some(&q_alias)),
         joins: Vec::new(),
     });
-    match kind {
+    let result = match kind {
         QuantifierKind::Any => {
             let sel = select_from_one(
                 None,
@@ -781,7 +1413,7 @@ fn lower_quantifier(
                 Vec::new(),
                 None,
             );
-            Ok(exists(sel))
+            exists(sel)
         }
         QuantifierKind::None => {
             let sel = select_from_one(
@@ -796,7 +1428,7 @@ fn lower_quantifier(
                 Vec::new(),
                 None,
             );
-            Ok(unary(ast::UnaryOperator::Not, exists(sel)))
+            unary(ast::UnaryOperator::Not, exists(sel))
         }
         QuantifierKind::All => {
             let neg = or_all(vec![
@@ -809,7 +1441,7 @@ fn lower_quantifier(
                 Vec::new(),
                 None,
             );
-            Ok(unary(ast::UnaryOperator::Not, exists(sel)))
+            unary(ast::UnaryOperator::Not, exists(sel))
         }
         QuantifierKind::Single => {
             let sel = select_from_one(
@@ -824,16 +1456,24 @@ fn lower_quantifier(
                 Vec::new(),
                 None,
             );
-            Ok(bin(subquery(sel), ast::Operator::Equals, lit_int(1)))
+            bin(subquery(sel), ast::Operator::Equals, lit_int(1))
         }
-    }
+    };
+    Ok(Box::new(ast::Expr::Case {
+        base: None,
+        when_then_pairs: vec![(is_null(list_expr), lit_null())],
+        else_expr: Some(result),
+    }))
 }
 
 #[expect(
     clippy::vec_box,
     reason = "turso_ast::Expr::FunctionCall takes Vec<Box<Expr>>"
 )]
-fn lower_args(args: &[Spanned<Expression>], scope: &mut ExprScope) -> Result<Vec<Box<ast::Expr>>> {
+fn lower_args(
+    args: &[Spanned<Expression>],
+    scope: &mut ExprScope<'_>,
+) -> Result<Vec<Box<ast::Expr>>> {
     let mut out = Vec::with_capacity(args.len());
     for arg in args {
         out.push(lower_expr(&arg.value, scope)?);
@@ -841,9 +1481,30 @@ fn lower_args(args: &[Spanned<Expression>], scope: &mut ExprScope) -> Result<Vec
     Ok(out)
 }
 
+fn restore_var(scope: &mut ExprScope<'_>, var: &str, prev: Option<VarBinding>) {
+    match prev {
+        Some(old) => {
+            scope.vars.insert(var.to_owned(), old);
+        }
+        None => {
+            scope.vars.remove(var);
+        }
+    }
+}
+
 fn is_definitely_numeric(expr: &Expression) -> bool {
     matches!(
         expr,
         Expression::Literal(Literal::Integer(_) | Literal::Real(_))
+    )
+}
+
+fn is_container_expr(expr: &Expression) -> bool {
+    matches!(
+        expr,
+        Expression::List(_)
+            | Expression::Map(_)
+            | Expression::ListComprehension { .. }
+            | Expression::Slice { .. }
     )
 }
