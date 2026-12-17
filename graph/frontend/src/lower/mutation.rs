@@ -28,7 +28,7 @@ use crate::lower::ast_builder::{
     and_all, bin, lit_int, lit_null, lit_real, lit_text, one_select, qual, result_col,
     select_from_one, sorted_col, table_ref,
 };
-use crate::lower::expr::{contains_aggregate, lower_expr, ExprScope, VarBinding};
+use crate::lower::expr::{contains_aggregate, infer_expr_type, lower_expr, ExprScope, VarBinding};
 use crate::lower::LowerOptions;
 use crate::params::Parameters;
 use crate::schema_init::{
@@ -43,15 +43,15 @@ enum BoundValue {
     Scalar(Value),
 }
 
-/// Executes a mutating Cypher `Query` atomically and returns rows from any
-/// trailing `RETURN` clause.
+/// Executes a mutating Cypher `Query` atomically and returns rows and inferred
+/// column value types from any trailing `RETURN` clause.
 pub(crate) fn execute_mutation(
     conn: &Arc<Connection>,
     graph: &RegisteredGraph,
     query: &Query,
     params: &Parameters,
     options: LowerOptions,
-) -> Result<Vec<Vec<Value>>> {
+) -> Result<(Vec<Vec<Value>>, Vec<turso_graph_ir::ValueType>)> {
     if !graph.owned {
         return Err(Error::not_supported(
             "Cypher mutations currently require an owned graph (`create_owned_graph`)",
@@ -86,7 +86,7 @@ pub(crate) fn execute_mutation(
 
         match return_clause {
             Some(ret) => eval_mutation_return(conn, graph, graph_id, ret, &rows, params, options),
-            None => Ok(Vec::new()),
+            None => Ok((Vec::new(), Vec::new())),
         }
     })
 }
@@ -859,9 +859,9 @@ fn eval_mutation_return(
     bindings: &[HashMap<String, BoundValue>],
     params: &Parameters,
     options: LowerOptions,
-) -> Result<Vec<Vec<Value>>> {
+) -> Result<(Vec<Vec<Value>>, Vec<turso_graph_ir::ValueType>)> {
     if bindings.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let nodes_tbl = owned_nodes_table(graph_id);
     let edges_tbl = owned_edges_table(graph_id);
@@ -870,6 +870,7 @@ fn eval_mutation_return(
     let mut shared_params = HashMap::new();
     let mut shared_param_order = Vec::new();
     let mut alias_seq = 0usize;
+    let mut inferred_types = Vec::new();
 
     for binding in bindings {
         let mut scope = ExprScope::new(options, Some(graph));
@@ -927,6 +928,7 @@ fn eval_mutation_return(
         }
 
         let mut cols = Vec::with_capacity(proj.items.len());
+        let record_types = inferred_types.is_empty();
         for (idx, item) in proj.items.iter().enumerate() {
             match item {
                 turso_graph_cypher::ProjectionItem::Expression { expression, alias } => {
@@ -934,6 +936,9 @@ fn eval_mutation_return(
                         .as_ref()
                         .map(|a| a.value.clone())
                         .unwrap_or_else(|| format!("c{idx}"));
+                    if record_types {
+                        inferred_types.push(infer_expr_type(&expression.value, &scope.vars));
+                    }
                     let lowered = lower_expr(&expression.value, &mut scope)?;
                     cols.push(result_col(lowered, Some(&col_name)));
                 }
@@ -941,8 +946,11 @@ fn eval_mutation_return(
                     let mut names = binding.keys().cloned().collect::<Vec<_>>();
                     names.sort();
                     for var_name in names {
-                        let lowered =
-                            lower_expr(&Expression::Variable(var_name.clone()), &mut scope)?;
+                        let var_expr = Expression::Variable(var_name.clone());
+                        if record_types {
+                            inferred_types.push(infer_expr_type(&var_expr, &scope.vars));
+                        }
+                        let lowered = lower_expr(&var_expr, &mut scope)?;
                         cols.push(result_col(lowered, Some(&var_name)));
                     }
                 }
@@ -1061,7 +1069,7 @@ fn eval_mutation_return(
 
     let mut stmt = conn.prepare_ast_stmt(ast::Stmt::Select(final_select))?;
     bind_query_params(&mut stmt, &shared_param_order, params)?;
-    Ok(stmt.run_collect_rows()?)
+    Ok((stmt.run_collect_rows()?, inferred_types))
 }
 
 fn insert_owned_node(

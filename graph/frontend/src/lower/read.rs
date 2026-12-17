@@ -25,7 +25,7 @@ use crate::lower::ast_builder::{
     json_path_literal, lateral_subquery, lit_int, lit_text, name, one_select, or_all, qual,
     result_col, select_from_one, sorted_col, subquery, table_call, table_ref,
 };
-use crate::lower::expr::{contains_aggregate, lower_expr, ExprScope, VarBinding};
+use crate::lower::expr::{contains_aggregate, infer_expr_type, lower_expr, ExprScope, VarBinding};
 use crate::lower::{CompiledQuery, LowerOptions};
 use crate::schema_init::{
     owned_edges_table, owned_labels_table, owned_nodes_table, owned_roles_table,
@@ -45,7 +45,7 @@ pub(crate) fn lower_query(
     let mut shared_param_order = Vec::new();
     let mut alias_seq = 0usize;
 
-    let first = lower_branch(
+    let (first, result_types) = lower_branch(
         graph,
         &query.clauses,
         options,
@@ -61,12 +61,13 @@ pub(crate) fn lower_query(
         return Ok(CompiledQuery {
             select: ast::Select { with, ..first },
             param_order: shared_param_order,
+            result_types,
         });
     }
 
     let mut compounds = Vec::with_capacity(query.unions.len());
     for branch in &query.unions {
-        let sel = lower_branch(
+        let (sel, _) = lower_branch(
             graph,
             &branch.clauses,
             options,
@@ -97,6 +98,7 @@ pub(crate) fn lower_query(
             limit: first.limit,
         },
         param_order: shared_param_order,
+        result_types,
     })
 }
 
@@ -1295,8 +1297,12 @@ impl<'a> StageBuilder<'a> {
         Ok(())
     }
 
-    fn finish_projection(&mut self, proj: &ProjectionClause) -> Result<ast::Select> {
+    fn finish_projection(
+        &mut self,
+        proj: &ProjectionClause,
+    ) -> Result<(ast::Select, Vec<turso_graph_ir::ValueType>)> {
         let mut columns = Vec::new();
+        let mut result_types = Vec::new();
         let mut has_agg = false;
         let mut non_agg_exprs = Vec::new();
         let mut alias_map: HashMap<String, Box<ast::Expr>> = HashMap::new();
@@ -1307,8 +1313,9 @@ impl<'a> StageBuilder<'a> {
                     let mut names = self.scope.vars.keys().cloned().collect::<Vec<_>>();
                     names.sort();
                     for var_name in names {
-                        let expr =
-                            lower_expr(&Expression::Variable(var_name.clone()), &mut self.scope)?;
+                        let var_expr = Expression::Variable(var_name.clone());
+                        result_types.push(infer_expr_type(&var_expr, &self.scope.vars));
+                        let expr = lower_expr(&var_expr, &mut self.scope)?;
                         alias_map.insert(var_name.clone(), expr.clone());
                         non_agg_exprs.push(expr.clone());
                         columns.push(result_col(expr, Some(&var_name)));
@@ -1316,6 +1323,7 @@ impl<'a> StageBuilder<'a> {
                 }
                 ProjectionItem::Expression { expression, alias } => {
                     let col_alias = projection_alias(expression, alias.as_ref(), idx);
+                    result_types.push(infer_expr_type(&expression.value, &self.scope.vars));
                     let lowered = lower_expr(&expression.value, &mut self.scope)?;
                     if contains_aggregate(&expression.value) {
                         has_agg = true;
@@ -1328,7 +1336,9 @@ impl<'a> StageBuilder<'a> {
             }
         }
 
-        self.build_projection_select(proj, columns, has_agg, non_agg_exprs, &alias_map)
+        let sel =
+            self.build_projection_select(proj, columns, has_agg, non_agg_exprs, &alias_map)?;
+        Ok((sel, result_types))
     }
 
     #[expect(clippy::vec_box, reason = "turso_ast stores expressions boxed")]
@@ -1445,7 +1455,7 @@ fn lower_branch(
     alias_seq: &mut usize,
     shared_params: &mut HashMap<String, u32>,
     shared_param_order: &mut Vec<String>,
-) -> Result<ast::Select> {
+) -> Result<(ast::Select, Vec<turso_graph_ir::ValueType>)> {
     let mut stage = StageBuilder::new(
         graph,
         options,
@@ -1456,7 +1466,7 @@ fn lower_branch(
         std::mem::take(shared_param_order),
     );
 
-    let result = (|| -> Result<ast::Select> {
+    let result = (|| -> Result<(ast::Select, Vec<turso_graph_ir::ValueType>)> {
         for clause in clauses {
             match &clause.value {
                 Clause::Match(m) => stage.lower_match(m)?,

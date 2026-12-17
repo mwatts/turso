@@ -49,7 +49,7 @@ pub use schema_init::{
 pub use schema_state::{
     ExtensionRecord, RegisteredGraph, RegisteredRole, RegisteredSource, SchemaState, SourceKind,
 };
-pub use session::{GraphConnection, GraphHostMode};
+pub use session::{GraphConnection, GraphHostMode, QueryResult};
 pub use snapshot::{DEFAULT_END_ROLE_ID, DEFAULT_START_ROLE_ID};
 pub use statement::{DeferredStep, GraphStatement};
 pub use typing_hook::TypingMode;

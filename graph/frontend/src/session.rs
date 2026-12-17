@@ -37,6 +37,13 @@ use crate::snapshot::build_csr_snapshot;
 use crate::statement::{DeferredStep, GraphStatement};
 use crate::vtab::register_attach_vtabs;
 
+/// Result rows together with inferred Cypher column value types.
+#[derive(Debug, Clone)]
+pub struct QueryResult {
+    pub rows: Vec<Vec<Value>>,
+    pub result_types: Vec<turso_graph_ir::ValueType>,
+}
+
 /// How a `GraphConnection` is bound to its underlying `turso_core::Connection`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphHostMode {
@@ -437,6 +444,17 @@ impl GraphConnection {
         cypher: &str,
         params: &Parameters,
     ) -> Result<Vec<Vec<Value>>> {
+        Ok(self.execute_cypher_typed(graph_name, cypher, params)?.rows)
+    }
+
+    /// Executes any parameterized Cypher read or mutation query against
+    /// `graph_name` and returns both rows and inferred column value types.
+    pub fn execute_cypher_typed(
+        &self,
+        graph_name: &str,
+        cypher: &str,
+        params: &Parameters,
+    ) -> Result<QueryResult> {
         let query = turso_graph_cypher::parse(cypher)?;
         let state = self.schema_state()?;
         let graph = state
@@ -444,7 +462,7 @@ impl GraphConnection {
             .ok_or_else(|| Error::catalog(format!("unknown graph `{graph_name}`")))?
             .clone();
         if is_mutation_query(&query) {
-            let rows = crate::lower::mutation::execute_mutation(
+            let (rows, result_types) = crate::lower::mutation::execute_mutation(
                 &self.conn,
                 &graph,
                 &query,
@@ -452,7 +470,7 @@ impl GraphConnection {
                 self.lower_options(),
             )?;
             self.session.invalidate_snapshots();
-            Ok(rows)
+            Ok(QueryResult { rows, result_types })
         } else {
             let compiled = compile_read_query(&graph, &query, self.lower_options())?;
             let mut core_stmt = self
@@ -461,7 +479,10 @@ impl GraphConnection {
             bind_query_params(&mut core_stmt, &compiled.param_order, params)?;
             let schema = self.conn.current_schema();
             let mut stmt = GraphStatement::from_core(core_stmt, schema, state);
-            stmt.run_collect_rows()
+            Ok(QueryResult {
+                rows: stmt.run_collect_rows()?,
+                result_types: compiled.result_types,
+            })
         }
     }
 

@@ -22,10 +22,12 @@ pub(crate) struct LowerOptions {
 }
 
 /// Output of compiling a read-only Cypher query into `turso_ast::Select`,
-/// including the 1-based positional order of referenced `$param` names.
+/// including the 1-based positional order of referenced `$param` names and
+/// inferred column value types.
 pub(crate) struct CompiledQuery {
     pub(crate) select: ast::Select,
     pub(crate) param_order: Vec<String>,
+    pub(crate) result_types: Vec<turso_graph_ir::ValueType>,
 }
 
 /// Returns true when any clause in `query` mutates graph state.

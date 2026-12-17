@@ -228,3 +228,9 @@ This project includes graph-query fixtures behaviorally adapted from Samyama:
 * License: licenses/graph/samyama-apache-license.md (Apache License v2.0)
 * Source revision: 4520154a65838d2e17a51b91882a99df816365c3
 * Homepage: https://github.com/samyama-ai/samyama-graph
+
+The graph conformance testkit depends on gherkin, distributed by the cucumber-rs contributors:
+
+* License: licenses/graph/gherkin-apache-license.md (Apache License v2.0)
+* License: licenses/graph/gherkin-mit-license.md (MIT License)
+* Homepage: https://github.com/cucumber-rs/gherkin

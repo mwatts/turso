@@ -292,6 +292,62 @@ pub(crate) fn lower_expr(expr: &Expression, scope: &mut ExprScope<'_>) -> Result
     }
 }
 
+/// Infers the logical `turso_graph_ir::ValueType` of a Cypher expression from
+/// its active variable bindings and AST shape (used for entity/boolean result
+/// formatting).
+pub(crate) fn infer_expr_type(
+    expr: &Expression,
+    vars: &HashMap<String, VarBinding>,
+) -> turso_graph_ir::ValueType {
+    match expr {
+        Expression::Literal(Literal::Boolean(_))
+        | Expression::HasLabels { .. }
+        | Expression::Quantifier { .. }
+        | Expression::PatternPredicate { .. } => turso_graph_ir::ValueType::Boolean,
+        Expression::PatternSubquery { count: false, .. } => turso_graph_ir::ValueType::Boolean,
+        Expression::PatternSubquery { count: true, .. } => turso_graph_ir::ValueType::Integer,
+        Expression::Unary {
+            operator: UnaryOperator::Not | UnaryOperator::IsNull | UnaryOperator::IsNotNull,
+            ..
+        } => turso_graph_ir::ValueType::Boolean,
+        Expression::Binary {
+            operator:
+                BinaryOperator::Or
+                | BinaryOperator::Xor
+                | BinaryOperator::And
+                | BinaryOperator::Equal
+                | BinaryOperator::NotEqual
+                | BinaryOperator::Less
+                | BinaryOperator::LessOrEqual
+                | BinaryOperator::Greater
+                | BinaryOperator::GreaterOrEqual
+                | BinaryOperator::In
+                | BinaryOperator::StartsWith
+                | BinaryOperator::EndsWith
+                | BinaryOperator::Contains,
+            ..
+        } => turso_graph_ir::ValueType::Boolean,
+        Expression::Variable(v) => match vars.get(v) {
+            Some(VarBinding::OwnedNode { .. } | VarBinding::AdoptedNode { .. }) => {
+                turso_graph_ir::ValueType::Node
+            }
+            Some(VarBinding::OwnedEdge { .. } | VarBinding::AdoptedEdge { .. }) => {
+                turso_graph_ir::ValueType::Relationship
+            }
+            _ => turso_graph_ir::ValueType::Any,
+        },
+        Expression::Function { name, .. } => {
+            let lc = name.value.to_ascii_lowercase();
+            match lc.as_str() {
+                "toboolean" | "tobooleanornull" => turso_graph_ir::ValueType::Boolean,
+                "startnode" | "endnode" => turso_graph_ir::ValueType::Node,
+                _ => turso_graph_ir::ValueType::Any,
+            }
+        }
+        _ => turso_graph_ir::ValueType::Any,
+    }
+}
+
 /// Returns true if `expr` contains an aggregate function call.
 pub(crate) fn contains_aggregate(expr: &Expression) -> bool {
     match expr {
